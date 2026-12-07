@@ -1,23 +1,46 @@
-# Petar VPS custom change navigation
+# Petar's custom review keyboard navigation
 
-Based on upstream v0.27.12. Custom code-review build adds Alt+Down / Alt+Up and toolbar buttons with change count. A change is one adjacent block of added/deleted lines, not a whole context hunk. Both single-file and all-files views support full-file context; navigation wraps. Text inputs retain their keys. Git status and tree navigation ignore modified arrows.
+Based on upstream **v0.29.22** (merged into `petar/custom`; first built on v0.27.12, commit 8328c72c0a).
+The custom keys sit on top of upstream's own navigation; upstream's keys are unchanged.
 
-Build (Bun 1.3.14):
+| Key | Does | Upstream equivalent kept |
+| --- | --- | --- |
+| Alt+Down / Alt+Up | Next / previous change block (adjacent added/deleted lines, not a whole hunk), **wrapping** at either end. Single-file and All files views, full-file context included. | `N` / `Shift+N` (same walk, no wrap); `Alt+F5` / `Shift+Alt+F5` (crosses files) |
+| ↑ / ↓ buttons + "N changes" / "Change i of n" | Bar above the diff (single file) and above All files; same as Alt+Up / Alt+Down. | none |
+| Alt+Right / Alt+Left | Open next / previous file in file-tree order (folders first, `getVisualFileOrder`), wrapping; skips viewed files while "hide viewed" is on; respects the file filter. In All files it starts from the visible file. | none (`]` / `[` scroll All files, `J` / `K` move in the tree) |
+| Alt+F (Option+F) | Alias for `V` (toggle viewed), incl. auto-collapse in All files. Matched by physical `KeyF`, since Option+F types `ƒ`. | `V` |
+
+Text inputs, menus, listboxes, dialogs and edit sessions keep their keys. The file tree ignores modified arrows.
+All keys are listed in Settings → Shortcuts (scope `review-custom-navigation`, sections File Navigation / File Actions).
+
+**Windows:** upstream binds Alt+Left / Alt+Right to Go back / Go forward there, so the custom file keys are not bound on Windows (`platformBindings.windows: []`). macOS (Back = Ctrl+-) and Linux (Ctrl+Alt+-) have no clash.
+
+## Where it lives
+
+- `packages/ui/shortcuts/code-review/customNavigation.shortcuts.ts`: the shortcut scope (registered in `packages/review-editor/shortcuts.ts` → `reviewSettingsShortcutRegistry`). Kept out of `reviewEditorShortcuts` so the Inbox's review keys don't claim these keys.
+- `packages/review-editor/utils/customNavigation.ts` (+ `.test.ts`): Alt+arrow / Alt+F matching, wrap, tree-order file stepping, change counting.
+- `packages/review-editor/components/ChangeNavigation.tsx`: the count + ↑/↓ bar.
+- `packages/review-editor/components/DiffViewer.tsx` and `AllFilesCodeView.tsx`: upstream's `jumpChange` takes a `wrap` flag; Alt+Up/Down and the bar call it. `AllFilesCodeView` shows the bar only with `showChangeNavigation` (set by `dock/panels/ReviewAllFilesDiffPanel.tsx`), so guides/Inbox/VS Code embeds are unchanged. Alt+F handled in its keydown next to `v`.
+- `packages/review-editor/App.tsx`: Alt+Left/Right (`useReviewCustomNavigationShortcuts`, gated by `canHandleExplorerKey`) and Alt+F in the single-file `v` handler.
+- `packages/review-editor/components/FileTree.tsx`: ignores Alt/Ctrl/Meta arrows.
+- `packages/ui/shortcuts.explorer.test.ts`: the explorer clash test now compares bindings per OS.
+
+## Build (Bun 1.3.14)
 
     bun install --frozen-lockfile
-    bun test packages/review-editor/utils/changeNavigation.test.ts packages/ui/shortcuts.test.ts
+    bun test packages/review-editor/utils/customNavigation.test.ts packages/review-editor/utils/changeNavigation.test.ts packages/ui/shortcuts.test.ts packages/ui/shortcuts.explorer.test.ts
+    DOM_TESTS=1 bun test --isolate packages/review-editor/components/DiffViewer.changeNavigation.test.tsx packages/review-editor/components/AllFilesCodeView.changeNavigation.test.tsx
+    bun run typecheck
+    bun run build:viewer-pin
     bun run build:review
     bun run build:hook
-    bun build apps/hook/server/index.ts --compile --target=bun-linux-x64 --outfile plannotator-custom
+    VERSION=$(jq -r .version package.json)
+    bun build apps/hook/server/index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+      --no-compile-autoload-tsconfig --no-compile-autoload-package-json --target=bun-linux-x64-baseline \
+      --define "__CLI_VERSION__=\"$VERSION\"" --define __PLANNOTATOR_RELEASE__=true --outfile plannotator-linux-x64
 
-20 focused tests pass. Production UI builds pass. Broad review-editor tsc reports existing errors outside this change (including Pierre SelectedLineRange compatibility and App annotation types); no claim of a clean whole-project typecheck.
+(The compile line mirrors `.github/workflows/release.yml`; use `--target=bun-darwin-arm64` for a Mac binary.)
 
-Browser QA: synthetic 1000-line file with replacements at lines 10, 500, 990. Full-file split view, buttons and Alt arrows tested in single-file and all-files panels, previous/next wrapping verified. A late file-load can reposition the view; navigate after the file has loaded.
+## Deployment history (v0.27.12 era)
 
-Deployment: /home/petar/plannotator on petarvps; code service image local/plannotator:0.27.12-navigation-4. Documents service stays on original0.27.12. Persistence/auth/tunnel unchanged. Original binary retained at bin/plannotator-0.27.12-original and original compose at compose.before-navigation.yaml. Rollback code image to local/plannotator:0.27.12 and recreate only code service. Never replace review data to upgrade binaries.
-
-File navigation update: Alt+Left / Alt+Right open the previous / next file and wrap at either end. In All files, navigation starts from the visible file and opens the destination in the single-file panel. Inputs and active dialogs/composers retain keyboard control. Shortcuts are listed in Settings. Verified against the deployed backend review in-browser: next, previous, and wrap in both directions. 20 focused tests and review/hook/compiled Linux builds pass. Previous image navigation-1 remains available; compose.before-file-navigation.yaml records its configuration.
-
-Viewed shortcut update: Alt+F (Option+F on macOS) aliases V in single-file and all-files views, including existing auto-collapse behavior. Uses physical KeyF for macOS Option-generated characters; ignores typing targets and overlays. Verified mark/unmark in both live surfaces, restoring the original viewed state. 20 focused tests and all production builds passed. Rollback image navigation-2; compose.before-viewed-shortcut.yaml.
-
-Tree-order correction: Alt+Left/Right reuse buildFileTree + getVisualFileOrder, matching the navigator folder-first traversal instead of raw git diff order. Wraps and skips viewed files when hidden, keeping position even after the active file is marked viewed. User primarily uses Tree view. Live QA verified all-articles/actions.ts → article/__tests__/archivePrompt.e2e.test.ts → article/[slug]/page.tsx and reverse. 36 focused tests and production builds passed. Rollback image navigation-3; compose.before-tree-navigation.yaml.
+petarvps: `/home/petar/plannotator`, code service image `local/plannotator:0.27.12-navigation-5`; documents service stayed on the original 0.27.12. Rollback images navigation-1..4 and `compose.before-*.yaml` files are kept there. Never replace review data to upgrade binaries.

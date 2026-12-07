@@ -2,7 +2,12 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { resetStorageBackend, setStorageBackend } from '../utils/storage';
 import { SETTINGS } from './settings';
 import { ConfigStoreForTest } from './configStore';
-import { setReviewDefaultDiffType, setReviewPanelView } from './reviewView';
+import {
+  getProviderReviewDefaultDiffType,
+  setProviderReviewDefaultDiffType,
+  setReviewDefaultDiffType,
+  setReviewPanelView,
+} from './reviewView';
 
 function installMemoryBackend(): Map<string, string> {
   const values = new Map<string, string>();
@@ -75,6 +80,53 @@ describe('reviewPanelViewLastUsed setting', () => {
     expect(store.get('reviewPanelViewLastUsed')).toBe('tree');
   });
 
+  const jj = {
+    id: 'jj',
+    label: 'Jujutsu',
+    defaultDiffType: 'jj-current',
+    diffOptions: [
+      { id: 'jj-current', label: 'Current', description: 'Current change' },
+      { id: 'jj-line', label: 'Line', description: 'Line of work' },
+    ],
+  };
+
+  test('the Jujutsu default is its own value: Git writes never touch it, and it never touches Git', () => {
+    installMemoryBackend();
+    const store = makeStore();
+
+    expect(getProviderReviewDefaultDiffType(jj, store)).toBe('jj-current');
+    setProviderReviewDefaultDiffType('jj', 'jj-line', store);
+    expect(getProviderReviewDefaultDiffType(jj, store)).toBe('jj-line');
+    expect(store.get('defaultDiffType')).toBe('since-base');
+
+    setReviewDefaultDiffType('merge-base', store);
+    setReviewPanelView('sections', undefined, store);
+    expect(getProviderReviewDefaultDiffType(jj, store)).toBe('jj-line');
+    // Git stays on its original key only; no copy that could go stale.
+    expect(store.get('reviewDefaults').git).toBeUndefined();
+  });
+
+  test('a Git-shaped or unknown saved jj value reads as jj-current', () => {
+    installMemoryBackend();
+    const store = makeStore();
+    for (const bad of ['since-base', 'merge-base', 'jj-nope']) {
+      setProviderReviewDefaultDiffType('jj', bad, store);
+      expect(getProviderReviewDefaultDiffType(jj, store)).toBe('jj-current');
+    }
+  });
+
+  test('settings saved before Jujutsu defaults keep working without a rewrite', () => {
+    const values = installMemoryBackend();
+    values.set('plannotator-default-diff-type', 'branch');
+    const store = makeStore();
+    // The old cookie, including its retired alias, is still the Git default.
+    expect(store.get('defaultDiffType')).toBe('merge-base');
+    // And the old config.json key still wins on load.
+    store.init({ diffOptions: { defaultDiffType: 'unstaged' } });
+    expect(store.get('defaultDiffType')).toBe('unstaged');
+    expect(getProviderReviewDefaultDiffType(jj, store)).toBe('jj-current');
+  });
+
   test('local-vs-remote persists as a Tree-compatible default', () => {
     const values = installMemoryBackend();
     const store = makeStore();
@@ -85,5 +137,32 @@ describe('reviewPanelViewLastUsed setting', () => {
     expect(store.get('defaultDiffType')).toBe('local-vs-remote');
     expect(store.get('reviewPanelView')).toBe('tree');
     expect(values.get('plannotator-default-diff-type')).toBe('local-vs-remote');
+  });
+});
+
+describe('reviewPanelView default', () => {
+  test('a profile with no cookie resolves to Tree', () => {
+    // Owner ruling (#1463 / #1474): the first-run "Set up your review view"
+    // chooser is gone, so the registry default IS the opening view for a new
+    // reviewer. Tree is also the view every diff type can render, which is
+    // what makes the coupled (reviewPanelView, defaultDiffType) pair
+    // consistent with no reconciliation.
+    installMemoryBackend();
+    const store = makeStore();
+
+    expect(SETTINGS.reviewPanelView.fromCookie()).toBeUndefined();
+    expect(store.get('reviewPanelView')).toBe('tree');
+    // Nothing is snapped: the resolved diff default is untouched by the view.
+    expect(store.get('defaultDiffType')).toBe('since-base');
+  });
+
+  test('an existing Git status cookie still wins over the new default', () => {
+    // Failure caught: the default flip reaching reviewers who already chose
+    // Git status — the one group this change must be invisible to.
+    const values = installMemoryBackend();
+    values.set('plannotator-review-panel-view', 'sections');
+    const store = makeStore();
+
+    expect(store.get('reviewPanelView')).toBe('sections');
   });
 });

@@ -19,6 +19,7 @@ import {
   type MarkerReviewOutput,
 } from "./marker-review";
 import type { ResolvedReviewProfile } from "@plannotator/shared/review-profiles";
+import { planAgentJobSpawn } from "@plannotator/ai/providers/command-path";
 
 const cursor = MARKER_ENGINES.cursor;
 const opencode = MARKER_ENGINES.opencode;
@@ -84,9 +85,9 @@ const validReview: MarkerReviewOutput = {
 // ===========================================================================
 
 describe("buildMarkerCommand: cursor", () => {
-  test("uses the `agent` binary, read-only flags, prompt as trailing argv", () => {
+  test("uses the `cursor-agent` binary, read-only flags, prompt as trailing argv", () => {
     const { command } = buildMarkerCommand(cursor, "review this", "gpt-5", "/repo");
-    expect(command[0]).toBe("agent");
+    expect(command[0]).toBe("cursor-agent");
     expect(command).toContain("-p");
     expect(command[command.indexOf("--mode") + 1]).toBe("ask");
     expect(command[command.indexOf("--sandbox") + 1]).toBe("enabled");
@@ -135,21 +136,62 @@ describe("buildMarkerCommand: opencode", () => {
     expect(command[1]).toBe("run");
     expect(command[command.indexOf("--format") + 1]).toBe("json");
     expect(command[command.indexOf("--agent") + 1]).toBe("plan");
-    expect(command[command.indexOf("--dir") + 1]).toBe("/repo");
     expect(command[command.indexOf("--model") + 1]).toBe("opencode/glm-5.1");
     expect(command).not.toContain("--dangerously-skip-permissions");
     expect(command[command.length - 1]).toBe("review this");
   });
 
-  test("omits --model when empty; --dir when no cwd", () => {
+  test("omits --model when empty", () => {
     expect(buildMarkerCommand(opencode, "p", "", "/repo").command).not.toContain("--model");
+  });
+
+  // #1609: OpenCode v2's `run` rejects `--dir` ("Unrecognized flag: --dir in
+  // command opencode run"). The working directory rides the job's spawn cwd
+  // instead (asserted end-to-end in agent-jobs-launch.test.ts), so the argv must
+  // never carry it, with or without a cwd.
+  test("never passes --dir, with or without a cwd (#1609)", () => {
+    const withCwd = buildMarkerCommand(opencode, "p", "opencode/glm-5.1", "/repo").command;
+    expect(withCwd).not.toContain("--dir");
+    expect(withCwd).not.toContain("/repo");
     expect(buildMarkerCommand(opencode, "p").command).not.toContain("--dir");
+  });
+});
+
+// #2372: on Windows Pi is a .cmd shim, which a job starts through cmd.exe,
+// and a Guided Review prompt (line breaks, quotes, the diff itself) cannot
+// cross cmd.exe. The failure: the prompt is dropped or cut, or the job is
+// refused, instead of the same run with the prompt on stdin.
+describe("Pi on Windows: the job's prompt moves to stdin for a .cmd shim", () => {
+  const piCmd = String.raw`C:\Users\me\.pi\agent\bin\pi.cmd`;
+  const prompt = 'Organize this diff.\n\n+const s = "100% & done";';
+
+  test("the built argv runs as the same Pi call through cmd.exe, prompt on stdin", () => {
+    const { command } = buildMarkerCommand(pi, prompt, "anthropic/claude-sonnet-4-5", "/repo", { thinking: "high" });
+    const launch = planAgentJobSpawn(command, {
+      which: (name) => (name === "pi" ? piCmd : null),
+      promptOnStdin: pi.promptOnStdin,
+      platform: "win32",
+      exists: () => false,
+      comspec: "cmd.exe",
+    });
+    expect(launch.unsafeScript).toBeUndefined();
+    expect(launch.stdinPrompt).toBe(prompt);
+    expect(launch.verbatim).toBe(true);
+    expect(launch.command.slice(0, 4)).toEqual(["cmd.exe", "/d", "/s", "/c"]);
+    const quoted = [piCmd, ...command.slice(1, -1)].map((arg) => `"${arg}"`).join(" ");
+    expect(launch.command[4]).toBe(`"${quoted}"`);
+    expect(command.slice(-2)).toEqual(["-p", prompt]);
+  });
+
+  test("an argv that does not end in -p <prompt> is not Pi's to move", () => {
+    expect(pi.promptOnStdin!(["pi", "--list-models"])).toBeNull();
+    expect(pi.promptOnStdin!(["pi"])).toBeNull();
   });
 });
 
 describe("buildMarkerCommand: copilot", () => {
   test("json output, non-interactive denial posture, read-only shell allowlist, prompt via -p", () => {
-    const { command } = buildMarkerCommand(MARKER_ENGINES.copilot, "review this", "claude-sonnet-5", "/repo");
+    const { command, stdinPrompt } = buildMarkerCommand(MARKER_ENGINES.copilot, "review this", "claude-sonnet-5", "/repo");
     expect(command[0]).toBe("copilot");
     expect(command[command.indexOf("-C") + 1]).toBe("/repo");
     expect(command[command.indexOf("--output-format") + 1]).toBe("json");
@@ -174,6 +216,7 @@ describe("buildMarkerCommand: copilot", () => {
     // Prompt is the VALUE of -p, last in argv.
     expect(command[command.length - 2]).toBe("-p");
     expect(command[command.length - 1]).toBe("review this");
+    expect(stdinPrompt).toBeUndefined();
   });
 
   test("omits --model for auto/empty/undefined; -C when no cwd", () => {
@@ -181,6 +224,93 @@ describe("buildMarkerCommand: copilot", () => {
     expect(buildMarkerCommand(MARKER_ENGINES.copilot, "p", "", "/repo").command).not.toContain("--model");
     expect(buildMarkerCommand(MARKER_ENGINES.copilot, "p", undefined, "/repo").command).not.toContain("--model");
     expect(buildMarkerCommand(MARKER_ENGINES.copilot, "p").command).not.toContain("-C");
+  });
+
+});
+
+// #3798: Copilot keeps `-p <prompt>` wherever that starts today, and pipes the
+// prompt on stdin only where `-p` cannot work: a Windows copilot.cmd shim
+// (cmd.exe refuses a prompt with a line break, so every job was refused) or a
+// command line over the platform's limit (the spawn fails). The failures: a
+// working run moved to stdin, or a run that cannot start left in argv.
+describe("Copilot's prompt: -p unless it cannot work (#3798)", () => {
+  const copilot = MARKER_ENGINES.copilot;
+  const prompt = 'Review this diff.\n\n+const s = "100% & | <done> !bang! ^caret";';
+  const copilotExe = String.raw`C:\tools\copilot.exe`;
+  const copilotCmd = String.raw`C:\Users\me\AppData\Roaming\npm\copilot.cmd`;
+
+  // As both runtimes' agent-jobs.ts start it: the built command, then
+  // planAgentJobSpawn with the engine's promptOnStdin.
+  function start(text: string, platform: NodeJS.Platform, found = "/usr/local/bin/copilot") {
+    const built = buildMarkerCommand(copilot, text, "claude-sonnet-5", "/repo", { platform });
+    const launch = planAgentJobSpawn(built.command, {
+      which: (name) => (name === "copilot" ? found : null),
+      stdinPrompt: built.stdinPrompt,
+      promptOnStdin: copilot.promptOnStdin,
+      platform,
+      exists: () => false,
+      comspec: "cmd.exe",
+    });
+    return { built, launch };
+  }
+
+  function expectArgvPrompt({ built, launch }: ReturnType<typeof start>, text: string) {
+    expect(built.stdinPrompt).toBeUndefined();
+    expect(built.command.slice(-2)).toEqual(["-p", text]);
+    expect(launch).toEqual({ command: built.command, stdinPrompt: undefined, verbatim: false });
+  }
+
+  function expectStdinPrompt({ built, launch }: ReturnType<typeof start>, text: string) {
+    expect(built.stdinPrompt).toBe(text);
+    expect(built.command).not.toContain("-p");
+    expect(built.command).not.toContain(text);
+    expect(launch.stdinPrompt).toBe(text);
+    expect(launch.unsafeScript).toBeUndefined();
+  }
+
+  test("an ordinary prompt on macOS and Linux stays -p <prompt>", () => {
+    expectArgvPrompt(start(prompt, "darwin"), prompt);
+    expectArgvPrompt(start(prompt, "linux"), prompt);
+  });
+
+  test("an ordinary prompt with copilot.exe on Windows stays -p <prompt>", () => {
+    expectArgvPrompt(start(prompt, "win32", copilotExe), prompt);
+  });
+
+  test("a copilot.cmd shim on Windows gets the prompt on stdin, the rest through cmd.exe", () => {
+    const run = start(prompt, "win32", copilotCmd);
+    expect(run.built.command.slice(-2)).toEqual(["-p", prompt]);
+    expect(run.launch.unsafeScript).toBeUndefined();
+    expect(run.launch.stdinPrompt).toBe(prompt);
+    expect(run.launch.verbatim).toBe(true);
+    expect(run.launch.command.slice(0, 4)).toEqual(["cmd.exe", "/d", "/s", "/c"]);
+    const quoted = [copilotCmd, ...run.built.command.slice(1, -2)].map((arg) => `"${arg}"`).join(" ");
+    expect(run.launch.command[4]).toBe(`"${quoted}"`);
+  });
+
+  test("a prompt too long for Windows' command line goes on stdin, with copilot.exe or copilot.cmd", () => {
+    const big = "+line of code\n".repeat(2_400); // 33,600 characters
+    expectStdinPrompt(start(big, "win32", copilotExe), big);
+    const viaCmd = start(big, "win32", copilotCmd);
+    expectStdinPrompt(viaCmd, big);
+    expect(viaCmd.launch.verbatim).toBe(true);
+    // Under the limit with copilot.exe, -p still works and is kept.
+    const fits = "+line of code\n".repeat(2_000); // 28,000 characters
+    expectArgvPrompt(start(fits, "win32", copilotExe), fits);
+  });
+
+  test("on Linux a prompt of 128 KiB or more (in bytes, not characters) goes on stdin", () => {
+    expectArgvPrompt(start("a".repeat(131_071), "linux"), "a".repeat(131_071));
+    expectStdinPrompt(start("a".repeat(131_072), "linux"), "a".repeat(131_072));
+    const wide = "é".repeat(65_536); // 65,536 characters, 131,072 bytes
+    expectStdinPrompt(start(wide, "linux"), wide);
+    // macOS has no per-argument limit: the same prompt starts there with -p.
+    expectArgvPrompt(start(wide, "darwin"), wide);
+  });
+
+  test("on macOS a command line over 1 MiB goes on stdin", () => {
+    expectArgvPrompt(start("a".repeat(1_000_000), "darwin"), "a".repeat(1_000_000));
+    expectStdinPrompt(start("a".repeat(1_048_576), "darwin"), "a".repeat(1_048_576));
   });
 });
 

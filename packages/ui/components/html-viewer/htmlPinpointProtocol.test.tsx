@@ -10,11 +10,15 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import React from 'react';
-import { act } from 'react';
+import { act, useLayoutEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { Annotation } from '../../types';
+import type { Annotation, HostDraft } from '../../types';
+import type { ViewerHandle } from '../Viewer';
+import type { HtmlViewerProps } from './HtmlViewer';
 import { AnnotationType } from '../../types';
 import { BRIDGE_PROTOCOL_VERSION } from './bridge-script';
+import { THUMBS_UP_LABEL } from '../../utils/quickLabels';
+import { expectFocusOn } from '../../../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const hookModule = hasDom ? await import('./useHtmlAnnotation') : null;
@@ -124,6 +128,16 @@ describe.if(hasDom)('parseHtmlElementAnchor (validated DTO)', () => {
 describe.if(hasDom)('parseBridgeMessage selection additions', () => {
   const rect = { top: 10, left: 10, width: 100, height: 20 };
 
+  test('pin visibility accepts booleans only', () => {
+    for (const visible of [true, false]) {
+      const message = { type: 'plannotator-bridge-pin-visibility', visible };
+      expect(hookModule!.parseBridgeMessage(message)).toEqual({ type: 'plannotator-bridge-pin-visibility', visible });
+    }
+    for (const visible of [undefined, null, 0, 'false', {}]) {
+      expect(hookModule!.parseBridgeMessage({ type: 'plannotator-bridge-pin-visibility', visible })).toBeNull();
+    }
+  });
+
   test('carries a validated anchor and the pinpoint flag', () => {
     const parsed = hookModule!.parseBridgeMessage({
       type: 'plannotator-bridge-selection',
@@ -137,6 +151,29 @@ describe.if(hasDom)('parseBridgeMessage selection additions', () => {
       pinpoint: true,
       anchor: { selector: 'p.intro', tagName: 'p', text: 'Hello' },
     });
+  });
+
+  test('rich copy: the selection only flags support; the answer carries bounded markup', () => {
+    const message = {
+      type: 'plannotator-bridge-selection',
+      text: 'Hello',
+      rect,
+    };
+    expect(hookModule!.parseBridgeMessage({ ...message, richCopy: true })).toMatchObject({ richCopy: true });
+    expect(hookModule!.parseBridgeMessage({ ...message, richCopy: 'yes' })).not.toHaveProperty('richCopy');
+    // Markup on the selection message is ignored: it is built on request only.
+    expect(hookModule!.parseBridgeMessage({ ...message, html: '<b>x</b>' })).not.toHaveProperty('html');
+
+    const answer = { type: 'plannotator-bridge-rich-copy' as const, id: 'rc-1', html: '<strong>Hello</strong>', text: 'Hello' };
+    expect(hookModule!.parseBridgeMessage(answer))
+      .toEqual({ ...answer, truncated: false, tooLarge: false });
+    expect(hookModule!.parseBridgeMessage({ ...answer, truncated: true })).toMatchObject({ truncated: true });
+    expect(hookModule!.parseBridgeMessage({ ...message, richCopy: true, textCut: true })).toMatchObject({ textCut: true });
+    expect(hookModule!.parseBridgeMessage({ ...answer, html: 'x'.repeat(256 * 1024 + 1), tooLarge: true }))
+      .toMatchObject({ html: '', tooLarge: true });
+    expect(hookModule!.parseBridgeMessage({ ...answer, html: 42 })).toMatchObject({ html: '' });
+    expect(hookModule!.parseBridgeMessage({ ...answer, id: '' })).toBeNull();
+    expect(hookModule!.parseBridgeMessage({ ...answer, id: 'x'.repeat(65) })).toBeNull();
   });
 
   test('a malformed anchor is dropped without rejecting the selection', () => {
@@ -197,10 +234,15 @@ describe.if(hasDom)('parseBridgeMessage selection additions', () => {
   });
 });
 
+const DISPLAY_ATTRIBUTES = [{ key: 'state', attribute: 'data-demo-state' }];
+const displayedState = (value: string) => ({ entries: [{ key: 'state', value }] });
+
 describe.if(hasDom)('pinpoint click-to-pin flow', () => {
   async function mountViewer(options: {
     mode: 'selection' | 'redline' | 'comment';
     onAdd: (ann: Annotation) => void;
+    displayedContextAttributes?: HtmlViewerProps['displayedContextAttributes'];
+    onHostDraft?: (draft: HostDraft | null) => void;
   }) {
     if (!htmlViewerModule) throw new Error('DOM test environment is not registered');
     const HtmlViewer = htmlViewerModule.HtmlViewer;
@@ -208,19 +250,24 @@ describe.if(hasDom)('pinpoint click-to-pin flow', () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     mountedRoots.push(root);
-    await act(async () => {
+    const handle = React.createRef<ViewerHandle>();
+    const render = (rawHtml: string) => act(async () => {
       root.render(
         <HtmlViewer
-          rawHtml="<html><body><p>Pinpoint target</p></body></html>"
+          ref={handle}
+          rawHtml={rawHtml}
           annotations={[]}
           onAddAnnotation={options.onAdd}
           onSelectAnnotation={() => {}}
           selectedAnnotationId={null}
           mode={options.mode}
           inputMethod="pinpoint"
+          displayedContextAttributes={options.displayedContextAttributes}
+          onHostDraft={options.onHostDraft}
         />,
       );
     });
+    await render('<html><body><p>Pinpoint target</p></body></html>');
     const iframe = host.querySelector<HTMLIFrameElement>('iframe');
     if (!iframe?.contentWindow) throw new Error('HTML iframe missing');
     const postSelection = async (data: Record<string, unknown>) => {
@@ -231,7 +278,7 @@ describe.if(hasDom)('pinpoint click-to-pin flow', () => {
         }));
       });
     };
-    return { postSelection };
+    return { postSelection, handle, iframe, render };
   }
 
   const selectionMessage = {
@@ -262,11 +309,231 @@ describe.if(hasDom)('pinpoint click-to-pin flow', () => {
     });
   }
 
+  test('a drag selection keeps its displayed context through the comment toolbar and Save', async () => {
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann), displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    await postSelection({ ...selectionMessage, anchor: undefined, displayedContext: displayedState('empty') });
+    const comment = document.querySelector<HTMLButtonElement>('.annotation-toolbar button[title="Comment"]');
+    if (!comment) throw new Error('Comment button missing');
+    await act(async () => comment.click());
+    await typeComment('Text selection in empty cart');
+    await saveComment();
+    expect(added[0]).toMatchObject({ text: 'Text selection in empty cart', displayedContext: displayedState('empty') });
+  });
+
+  test('keyboard pinpoint carries its snapshot through the comment-mode selection to Save', async () => {
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann), displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    await postSelection({
+      ...selectionMessage, pinpoint: true, targetKey: 'keyboard-pin', modeOverride: 'comment',
+      displayedContext: displayedState('keyboard'),
+    });
+    await typeComment('Keyboard pinpoint note');
+    await saveComment();
+    expect(added[0]).toMatchObject({ text: 'Keyboard pinpoint note', displayedContext: displayedState('keyboard') });
+  });
+
+  test('a textless pin and each extra target carry their own snapshot through peek, promotion, and Save', async () => {
+    const added: Annotation[] = [];
+    const { postSelection, handle } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann), displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    await postSelection({
+      ...selectionMessage, pinpoint: true, targetKey: 'image', text: '[element: Image]',
+      anchor: { selector: '#cart-image', tagName: 'img', text: '' }, displayedContext: displayedState('empty'),
+    });
+    for (const [key, state] of [['cart-title', 'full'], ['cart-total', 'loaded']] as const) {
+      await postSelection({
+        type: 'plannotator-bridge-multi-target-added', key, text: key,
+        anchor: { selector: `#${key}`, tagName: 'span' }, displayedContext: displayedState(state),
+      });
+    }
+    expect(handle.current?.peekComment?.()).toMatchObject({
+      originalText: '[element: Image]', displayedContext: displayedState('empty'),
+      htmlAdditionalTargets: [
+        { text: 'cart-title', displayedContext: displayedState('full') },
+        { text: 'cart-total', displayedContext: displayedState('loaded') },
+      ],
+    });
+    await postSelection({ type: 'plannotator-bridge-multi-target-removed', key: 'image' });
+    await typeComment('Promoted first extra');
+    await saveComment();
+    expect(added[0]).toMatchObject({
+      originalText: 'cart-title', htmlAnchor: { selector: '#cart-title' }, displayedContext: displayedState('full'),
+      htmlAdditionalTargets: [{ text: 'cart-total', displayedContext: displayedState('loaded') }],
+    });
+  });
+
+  test('a saved draft keeps its original displayed context after the bridge re-pins it', async () => {
+    const added: Annotation[] = [];
+    const { postSelection, handle, iframe } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann), displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    const restored: Record<string, unknown>[] = [];
+    iframe.contentWindow!.postMessage = (message: Record<string, unknown>) => {
+      if (message.type === 'plannotator-bridge-restore-draft') restored.push(message);
+    };
+    await postSelection({ type: 'plannotator-bridge-ready', protocolVersion: BRIDGE_PROTOCOL_VERSION });
+    for (const savedContext of [displayedState('empty'), undefined]) {
+      expect(handle.current?.reopenComment?.({
+        id: 'saved', blockId: '', startOffset: 0, endOffset: 0, createdA: 0,
+        type: AnnotationType.COMMENT, text: 'Previously drafted', originalText: selectionMessage.text,
+        htmlAnchor: selectionMessage.anchor, displayedContext: savedContext,
+      })).toBe(true);
+      await postSelection({ ...selectionMessage, pinpoint: true, restoreId: restored.at(-1)?.id, displayedContext: displayedState('full') });
+      expect(handle.current?.peekComment?.()?.displayedContext).toEqual(savedContext);
+      await saveComment();
+      expect(added.at(-1)?.text).toBe('Previously drafted');
+      expect(added.at(-1)?.displayedContext).toEqual(savedContext);
+    }
+  });
+
+  test('the host composer gets the snapshot with the target, not after the host composes', async () => {
+    const drafts: HostDraft[] = [];
+    const { postSelection } = await mountViewer({
+      mode: 'selection', onAdd: () => {}, displayedContextAttributes: DISPLAY_ATTRIBUTES,
+      onHostDraft: (draft) => { if (draft) drafts.push(draft); },
+    });
+    await postSelection({ ...selectionMessage, pinpoint: true, displayedContext: displayedState('empty') });
+    act(() => drafts[0]!.cancel());
+    await postSelection({ ...selectionMessage, pinpoint: true, displayedContext: displayedState('full') });
+    expect(drafts.map(({ annotation }) => annotation.displayedContext)).toEqual([displayedState('empty'), displayedState('full')]);
+  });
+
+  test('cancel and reselect never inherit the earlier target snapshot', async () => {
+    const added: Annotation[] = [];
+    const { postSelection, handle } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann), displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    await postSelection({ ...selectionMessage, pinpoint: true, displayedContext: displayedState('empty') });
+    const textarea = document.querySelector('[data-comment-popover] textarea')!;
+    await act(async () => textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(handle.current?.peekComment?.()).toBeNull();
+    await postSelection({ ...selectionMessage, pinpoint: true, displayedContext: displayedState('full') });
+    await typeComment('New target after cancel');
+    await saveComment();
+    expect(added[0]?.displayedContext).toEqual(displayedState('full'));
+    await postSelection({ ...selectionMessage, pinpoint: true });
+    expect(handle.current?.peekComment?.()).not.toHaveProperty('displayedContext');
+  });
+
+  test('replacing the document clears snapshots on both draft targets', async () => {
+    const { postSelection, handle, render } = await mountViewer({ mode: 'selection', onAdd: () => {}, displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    await postSelection({ ...selectionMessage, pinpoint: true, targetKey: 'primary', displayedContext: displayedState('empty') });
+    await postSelection({ type: 'plannotator-bridge-multi-target-added', key: 'extra', text: 'Extra', displayedContext: displayedState('full') });
+    expect(handle.current?.peekComment?.()?.htmlAdditionalTargets?.[0]?.displayedContext).toEqual(displayedState('full'));
+    await render('<html><body><p>Different document</p></body></html>');
+    const peek = handle.current?.peekComment?.();
+    expect(peek?.displayedContext).toBeUndefined();
+    expect(peek?.htmlAdditionalTargets?.[0]?.displayedContext).toBeUndefined();
+  });
+
+  test('malformed snapshots leave selections usable and do not reach Save', async () => {
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann), displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    for (const displayedContext of [
+      { entries: 'not an array' }, { entries: [{ key: 'state', value: false }] },
+      { entries: [{ key: 'state', value: 'a' }, { key: 'state', value: 'b' }] },
+      { entries: Array.from({ length: 9 }, (_, i) => ({ key: `s${i}`, value: 'large' })) },
+      displayedState('x'.repeat(161)),
+      { entries: Array.from({ length: 5 }, (_, i) => ({ key: `s${i}`, value: '界'.repeat(160) })) },
+    ]) {
+      await postSelection({ ...selectionMessage, pinpoint: true, displayedContext });
+      await typeComment('Valid note despite the payload');
+      await saveComment();
+    }
+    expect(added).toHaveLength(6);
+    expect(added.every((annotation) => !('displayedContext' in annotation))).toBe(true);
+  });
+
   test('a pinpoint selection opens the comment composer, not the toolbar', async () => {
     const { postSelection } = await mountViewer({ mode: 'selection', onAdd: () => {} });
     await postSelection({ ...selectionMessage, pinpoint: true });
     expect(document.querySelector('[data-comment-popover]')).not.toBeNull();
     expect(document.querySelector('.annotation-toolbar')).toBeNull();
+  });
+
+  test('a hidden slide hides its composer without losing the draft or its anchor', async () => {
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann) });
+    await postSelection({ ...selectionMessage, pinpoint: true });
+    await typeComment('Keep this slide comment');
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: false });
+    expect(document.querySelector('[data-comment-popover]')).toBeNull();
+    expect(added).toHaveLength(0);
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: true });
+    expect(document.querySelector<HTMLTextAreaElement>('[data-comment-popover] textarea')?.value)
+      .toBe('Keep this slide comment');
+    await saveComment();
+    expect(added).toHaveLength(1);
+    expect(added[0]!.text).toBe('Keep this slide comment');
+    expect(added[0]!.htmlAnchor).toEqual(selectionMessage.anchor);
+  });
+
+  const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+  test('the page replacing the target brings the hidden composer back with its text', async () => {
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann) });
+    await postSelection({ ...selectionMessage, pinpoint: true });
+    await typeComment('Comment on the replaced slide');
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: false });
+    expect(document.querySelector('[data-comment-popover]')).toBeNull();
+    // The bridge found the new element through the anchor: it re-anchors the
+    // composer on it, then reports the draft visible again.
+    await postSelection({ type: 'plannotator-bridge-selection-rect', rect: { top: 300, left: 40, width: 120, height: 24 } });
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: true });
+    expect(document.querySelector<HTMLTextAreaElement>('[data-comment-popover] textarea')?.value)
+      .toBe('Comment on the replaced slide');
+    await saveComment();
+    expect(added).toHaveLength(1);
+    expect(added[0]!.text).toBe('Comment on the replaced slide');
+  });
+
+  test('Escape while the composer is hidden closes the hidden draft and is used', async () => {
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: () => {} });
+    await postSelection({ ...selectionMessage, pinpoint: true });
+    await typeComment('Draft kept for later');
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: false });
+    (document.activeElement as HTMLElement | null)?.blur();
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    await act(async () => { document.body.dispatchEvent(escape); });
+    expect(escape.defaultPrevented).toBe(true);
+    // Closed, not just hidden: the target coming back shows nothing.
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: true });
+    expect(document.querySelector('[data-comment-popover]')).toBeNull();
+    // A second Escape is not taken by the closed draft.
+    const next = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    await act(async () => { document.body.dispatchEvent(next); });
+    expect(next.defaultPrevented).toBe(false);
+    // The draft text is kept: pinning the same element again restores it.
+    await postSelection({ ...selectionMessage, pinpoint: true });
+    expect(document.querySelector<HTMLTextAreaElement>('[data-comment-popover] textarea')?.value)
+      .toBe('Draft kept for later');
+    await typeComment(''); // leave no draft for the next test
+  });
+
+  test('the bridge closing the draft while the composer is hidden closes the composer', async () => {
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: () => {} });
+    await postSelection({ ...selectionMessage, pinpoint: true });
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: false });
+    // Escape inside the page: the bridge's ladder closes its pin.
+    await postSelection({ type: 'plannotator-bridge-selection-clear' });
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: true });
+    expect(document.querySelector('[data-comment-popover]')).toBeNull();
+  });
+
+  test('a composer shown again does not take focus from where the person is', async () => {
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: () => {} });
+    await postSelection({ ...selectionMessage, pinpoint: true });
+    await settle();
+    // A new composer takes focus: so not taking it below is the hidden-then-shown path, not a composer that never does.
+    expect(document.activeElement?.tagName).toBe('TEXTAREA');
+    await typeComment('Still here');
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: false });
+    // The person works in the page meanwhile.
+    const iframe = document.querySelector<HTMLIFrameElement>('iframe')!;
+    iframe.focus();
+    await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: true });
+    await settle();
+    const textarea = document.querySelector<HTMLTextAreaElement>('[data-comment-popover] textarea');
+    expect(textarea?.value).toBe('Still here');
+    expectFocusOn(iframe, 'the page frame');
+    await typeComment(''); // leave no draft for the next test
   });
 
   test('a plain drag selection still opens the markup toolbar', async () => {
@@ -275,6 +542,7 @@ describe.if(hasDom)('pinpoint click-to-pin flow', () => {
     expect(document.querySelector('.annotation-toolbar')).not.toBeNull();
     expect(document.querySelector('[data-comment-popover]')).toBeNull();
   });
+
 
   test('the HTML selection toolbar is comment-only plus the restored thumbs-up: no Delete, no label picker', async () => {
     // The restricted restore: exactly ONE label affordance (the hardcoded
@@ -309,6 +577,152 @@ describe.if(hasDom)('pinpoint click-to-pin flow', () => {
     expect(added[0]?.type).toBe(AnnotationType.COMMENT);
     expect(added[0]?.isQuickLabel).toBe(true);
     expect(added[0]?.text).toBe('Looks good');
+  });
+
+  test('opted in: the toolbar thumbs-up keeps the selection snapshot', async () => {
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann), displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    await postSelection({ ...selectionMessage, anchor: undefined, displayedContext: displayedState('empty') });
+    const thumbs = Array.from(document.querySelectorAll<HTMLButtonElement>('.annotation-toolbar button')).find(
+      (b) => b.title === 'Looks good',
+    );
+    if (!thumbs) throw new Error('thumbs-up missing');
+    await act(async () => thumbs.click());
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({ isQuickLabel: true, text: 'Looks good', displayedContext: displayedState('empty') });
+  });
+
+  function composerThumbsUp(): HTMLButtonElement | null {
+    return document.querySelector<HTMLButtonElement>(
+      '[data-comment-popover] button[aria-label="Looks good"]',
+    );
+  }
+
+  test('the pinpoint composer thumbs-up labels the pinned element in one click', async () => {
+    // A pinpoint click opens the composer, never the toolbar, so without
+    // this button an element cannot get a one-click thumbs-up at all. It
+    // must mint the same labeled comment the toolbar 👍 does, on the pinned
+    // element, carrying the anchor and element context a typed comment would.
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann) });
+    await postSelection({
+      ...selectionMessage,
+      pinpoint: true,
+      context: { tag: 'p', path: 'body > p' },
+    });
+    const thumbs = composerThumbsUp();
+    if (!thumbs) throw new Error('composer thumbs-up missing');
+    // Emoji only: the "Looks good" name lives in aria-label / tooltip.
+    expect(thumbs.textContent).toBe('👍');
+    await act(async () => thumbs.click());
+    expect(added).toHaveLength(1);
+    expect(added[0]!.type).toBe(AnnotationType.COMMENT);
+    expect(added[0]!.isQuickLabel).toBe(true);
+    expect(added[0]!.text).toBe(THUMBS_UP_LABEL.text);
+    expect(added[0]!.quickLabelTip).toBe(THUMBS_UP_LABEL.tip);
+    expect(added[0]!.originalText).toBe('Pinpoint target');
+    expect(added[0]!.htmlAnchor).toEqual(selectionMessage.anchor);
+    expect(added[0]!.elementContext).toMatchObject({ tag: 'p', path: 'body > p' });
+    expect(document.querySelector('[data-comment-popover]')).toBeNull();
+  });
+
+  test('opted in: the pinpoint composer thumbs-up keeps the pin snapshot', async () => {
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann), displayedContextAttributes: DISPLAY_ATTRIBUTES });
+    await postSelection({
+      ...selectionMessage,
+      pinpoint: true,
+      context: { tag: 'p', path: 'body > p' },
+      displayedContext: displayedState('full'),
+    });
+    const thumbs = composerThumbsUp();
+    if (!thumbs) throw new Error('composer thumbs-up missing');
+    await act(async () => thumbs.click());
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({
+      isQuickLabel: true,
+      originalText: 'Pinpoint target',
+      displayedContext: displayedState('full'),
+    });
+  });
+
+  test('not opted in: a valid snapshot from the bridge, and a saved one on reopen, never reach an annotation', async () => {
+    // Every Plannotator screen mounts HtmlViewer without displayedContextAttributes.
+    const added: Annotation[] = [];
+    const { postSelection, handle, iframe } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann) });
+    // A text selection through the toolbar's Comment, and a pinpoint with a shift-clicked extra target.
+    await postSelection({ ...selectionMessage, anchor: undefined, displayedContext: displayedState('empty') });
+    const comment = document.querySelector<HTMLButtonElement>('.annotation-toolbar button[title="Comment"]');
+    if (!comment) throw new Error('Comment button missing');
+    await act(async () => comment.click());
+    await typeComment('Selection note');
+    await saveComment();
+    await postSelection({ ...selectionMessage, pinpoint: true, targetKey: 'primary', displayedContext: displayedState('full') });
+    await postSelection({
+      type: 'plannotator-bridge-multi-target-added', key: 'extra', text: 'Extra',
+      anchor: { selector: '#extra', tagName: 'span' }, displayedContext: displayedState('loaded'),
+    });
+    const peek = handle.current?.peekComment?.();
+    expect(peek).not.toHaveProperty('displayedContext');
+    expect(peek?.htmlAdditionalTargets?.[0]).not.toHaveProperty('displayedContext');
+    await typeComment('Pin note');
+    await saveComment();
+    // Reopening an annotation that carries a saved snapshot does not bring it back.
+    const restored: Record<string, unknown>[] = [];
+    iframe.contentWindow!.postMessage = (message: Record<string, unknown>) => {
+      if (message.type === 'plannotator-bridge-restore-draft') restored.push(message);
+    };
+    await postSelection({ type: 'plannotator-bridge-ready', protocolVersion: BRIDGE_PROTOCOL_VERSION });
+    expect(handle.current?.reopenComment?.({
+      id: 'saved', blockId: '', startOffset: 0, endOffset: 0, createdA: 0,
+      type: AnnotationType.COMMENT, text: 'Previously drafted', originalText: selectionMessage.text,
+      htmlAnchor: selectionMessage.anchor, displayedContext: displayedState('empty'),
+    })).toBe(true);
+    await postSelection({ ...selectionMessage, pinpoint: true, restoreId: restored.at(-1)?.id, displayedContext: displayedState('full') });
+    expect(handle.current?.peekComment?.()).not.toHaveProperty('displayedContext');
+    await saveComment();
+    expect(added.map(({ text }) => text)).toEqual(['Selection note', 'Pin note', 'Previously drafted']);
+    expect(added[1]?.htmlAdditionalTargets).toHaveLength(1);
+    for (const annotation of added) {
+      expect(annotation).not.toHaveProperty('displayedContext');
+      for (const target of annotation.htmlAdditionalTargets ?? []) expect(target).not.toHaveProperty('displayedContext');
+    }
+  });
+
+  test('not opted in: the host composer draft carries no snapshot', async () => {
+    const drafts: HostDraft[] = [];
+    const { postSelection } = await mountViewer({
+      mode: 'selection', onAdd: () => {},
+      onHostDraft: (draft) => { if (draft) drafts.push(draft); },
+    });
+    await postSelection({ ...selectionMessage, pinpoint: true, displayedContext: displayedState('empty') });
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]!.annotation).not.toHaveProperty('displayedContext');
+  });
+
+  test('Mod+Enter still saves the typed comment; the thumbs-up takes no key and disables once typed', async () => {
+    const added: Annotation[] = [];
+    const { postSelection } = await mountViewer({ mode: 'selection', onAdd: (ann) => added.push(ann) });
+    await postSelection({ ...selectionMessage, pinpoint: true });
+    const textarea = document.querySelector<HTMLTextAreaElement>('[data-comment-popover] textarea');
+    if (!textarea) throw new Error('composer textarea missing');
+    const pressModEnter = async () => {
+      await act(async () => {
+        textarea.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true,
+        }));
+      });
+    };
+    // Empty composer: Mod+Enter is not routed to the thumbs-up.
+    await pressModEnter();
+    expect(added).toHaveLength(0);
+
+    await typeComment('the spacing is off here');
+    expect(composerThumbsUp()?.disabled).toBe(true);
+    await pressModEnter();
+    expect(added).toHaveLength(1);
+    expect(added[0]!.text).toBe('the spacing is off here');
+    expect(added[0]!.isQuickLabel).toBeUndefined();
   });
 
   test('redline mode is CLAMPED on HTML surfaces: a pinpoint selection opens the composer instead of auto-deleting', async () => {
@@ -904,18 +1318,21 @@ describe.if(hasDom)('multi-target composer flow (chips, promotion, submit)', () 
     await save();
     expect(added[0]!.htmlAdditionalTargets!.length).toBe(3);
 
-    // The composer's one-click "Looks good" path submits under the same cap.
+    // The composer's one-click 👍 submits the shift-click targets too, under
+    // the same cap.
     await post(primarySelection({ targetKey: 'ht-2' }));
     for (let i = 0; i < 8; i++) {
       await post(addedTarget(`host-cap-b-${i}`, `Target ${i}`));
     }
-    const looksGood = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('[data-comment-popover] button'),
-    ).find((b) => b.title.startsWith('Add "Looks good"'));
-    if (!looksGood) throw new Error('Looks good button missing');
-    await act(async () => { looksGood.click(); });
+    const thumbs = document.querySelector<HTMLButtonElement>(
+      '[data-comment-popover] button[aria-label="Looks good"]',
+    );
+    if (!thumbs) throw new Error('composer thumbs-up missing');
+    await act(async () => { thumbs.click(); });
     expect(added[1]!.isQuickLabel).toBe(true);
-    expect(added[1]!.htmlAdditionalTargets!.length).toBe(3);
+    expect(added[1]!.htmlAdditionalTargets!.map((t) => t.text)).toEqual([
+      'Target 0', 'Target 1', 'Target 2',
+    ]);
   });
 
   test('without maxAdditionalTargets the arm message and the 16 cap are unchanged', async () => {
@@ -1423,6 +1840,9 @@ describe.if(hasDom)('Interact/Annotate mode on static (srcdoc) surfaces', () => 
     annotateModeActive?: boolean;
     onAnnotateModeExit?: () => void;
     onAnnotateModeToggle?: () => void;
+    onStep?: (dir: 1 | -1) => void;
+    stepInInteract?: boolean;
+    onPageEscape?: () => void;
   } = {}) {
     if (!htmlViewerModule) throw new Error('DOM test environment is not registered');
     const HtmlViewer = htmlViewerModule.HtmlViewer;
@@ -1443,6 +1863,9 @@ describe.if(hasDom)('Interact/Annotate mode on static (srcdoc) surfaces', () => 
           annotateModeActive={options.annotateModeActive}
           onAnnotateModeExit={options.onAnnotateModeExit}
           onAnnotateModeToggle={options.onAnnotateModeToggle}
+          onStep={options.onStep}
+          stepInInteract={options.stepInInteract}
+          onPageEscape={options.onPageEscape}
         />,
       );
     });
@@ -1522,5 +1945,192 @@ describe.if(hasDom)('Interact/Annotate mode on static (srcdoc) surfaces', () => 
     });
     await post({ type: 'plannotator-bridge-annotate-toggle' });
     expect(toggles).toBe(1);
+  });
+
+  test('a bridge step message (a plain ] or [ in the page) reaches the host while armed (in Interact only with stepInInteract), with the frame focused, at most once per 150 ms', async () => {
+    // The Inbox steps through a thread's attachments on it. The page can post
+    // the message itself, so a page posting in a loop without the person's
+    // focus must not move anything, and a loop with focus is throttled.
+    const armed: number[] = [];
+    const { post } = await mountModeViewer({ annotateModeActive: true, onStep: (dir) => armed.push(dir) });
+    const iframe = document.querySelector<HTMLIFrameElement>('iframe')!;
+    // Not focused: a page posting every 50 ms moves nothing.
+    for (let i = 0; i < 5; i++) {
+      await post({ type: 'plannotator-bridge-step', dir: 1 });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    }
+    expect(armed).toEqual([]);
+    // Focused: one step, then nothing until 150 ms have passed; only 1 or -1.
+    await act(async () => { iframe.focus(); });
+    await post({ type: 'plannotator-bridge-step', dir: 2 });
+    await post({ type: 'plannotator-bridge-step', dir: '1' });
+    await post({ type: 'plannotator-bridge-step', dir: 1 });
+    await post({ type: 'plannotator-bridge-step', dir: 1 });
+    await post({ type: 'plannotator-bridge-step', dir: -1 });
+    expect(armed).toEqual([1]);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, htmlViewerModule!.STEP_MESSAGE_MIN_INTERVAL_MS + 20)); });
+    await post({ type: 'plannotator-bridge-step', dir: -1 });
+    expect(armed).toEqual([1, -1]);
+
+    // In Interact the page owns its keys: nothing reaches a host that did not opt in.
+    const interact: number[] = [];
+    const second = await mountModeViewer({ annotateModeActive: false, onStep: (dir) => interact.push(dir) });
+    let frames = document.querySelectorAll<HTMLIFrameElement>('iframe');
+    await act(async () => { frames[frames.length - 1]!.focus(); });
+    await second.post({ type: 'plannotator-bridge-step', dir: 1 });
+    expect(interact).toEqual([]);
+
+    // A host with stepInInteract takes it in Interact (the bridge offers only a key the page did not use), focused only.
+    const opted: number[] = [];
+    const third = await mountModeViewer({ annotateModeActive: false, stepInInteract: true, onStep: (dir) => opted.push(dir) });
+    await third.post({ type: 'plannotator-bridge-step', dir: 1 });
+    expect(opted).toEqual([]);
+    frames = document.querySelectorAll<HTMLIFrameElement>('iframe');
+    await act(async () => { frames[frames.length - 1]!.focus(); });
+    await third.post({ type: 'plannotator-bridge-step', dir: -1 });
+    expect(opted).toEqual([-1]);
+  });
+
+  test('a bridge page-escape (an Escape the page did not use, in Interact) reaches the host only in Interact, with the frame focused, at most once per 150 ms', async () => {
+    // The Inbox leaves full screen on it. The page can post it itself, so it
+    // is honored only for a key the person pressed in the frame, never in
+    // Annotate (whose Escape is annotate-exit), and a loop is throttled.
+    const seen: string[] = [];
+    const { post } = await mountModeViewer({ annotateModeActive: false, onPageEscape: () => seen.push('escape') });
+    const iframe = document.querySelector<HTMLIFrameElement>('iframe')!;
+    await post({ type: 'plannotator-bridge-page-escape' });
+    expect(seen).toEqual([]);
+    await act(async () => { iframe.focus(); });
+    await post({ type: 'plannotator-bridge-page-escape' });
+    await post({ type: 'plannotator-bridge-page-escape' });
+    expect(seen).toEqual(['escape']);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, htmlViewerModule!.STEP_MESSAGE_MIN_INTERVAL_MS + 20)); });
+    await post({ type: 'plannotator-bridge-page-escape' });
+    expect(seen).toEqual(['escape', 'escape']);
+
+    const armed: string[] = [];
+    const second = await mountModeViewer({ annotateModeActive: true, onPageEscape: () => armed.push('escape') });
+    const frames = document.querySelectorAll<HTMLIFrameElement>('iframe');
+    await act(async () => { frames[frames.length - 1]!.focus(); });
+    await second.post({ type: 'plannotator-bridge-page-escape' });
+    expect(armed).toEqual([]);
+  });
+});
+
+describe.if(hasDom)('parseHtmlElementContext (validated DTO)', () => {
+  // Failures to catch: a hostile page's newlines becoming markdown structure
+  // in agent-read feedback, a non-allowlisted attribute (a form value, an
+  // inline handler) surviving the boundary, unknown keys reaching React
+  // state, an oversized context landing in drafts, and a malformed context
+  // taking the whole selection message down with it.
+  const parse = () => hookModule!.parseHtmlElementContext;
+
+  test('accepts a well-formed context and lowercases the tag', () => {
+    expect(parse()({
+      tag: 'NAV', id: 'site-nav', classes: ['site-nav'], path: 'body > nav#site-nav',
+      role: 'navigation', name: 'Primary', attrs: [['aria-label', 'Primary']],
+      text: 'Home About', outline: '<nav id="site-nav">\n  <ul>…</ul>\n</nav>',
+      children: 2, rect: { x: 0, y: 0, w: 1280, h: 64, vw: 1280, vh: 800 },
+      landmark: 'header.site-header', heading: 'h1 "Acme"', component: 'data-component=AppNav',
+      page: { url: '/dashboard?tab=2', title: 'Acme — Dashboard' },
+    })).toEqual({
+      tag: 'nav', id: 'site-nav', classes: ['site-nav'], path: 'body > nav#site-nav',
+      role: 'navigation', name: 'Primary', attrs: [['aria-label', 'Primary']],
+      text: 'Home About', outline: '<nav id="site-nav">\n  <ul>…</ul>\n</nav>',
+      children: 2, rect: { x: 0, y: 0, w: 1280, h: 64, vw: 1280, vh: 800 },
+      landmark: 'header.site-header', heading: 'h1 "Acme"', component: 'data-component=AppNav',
+      page: { url: '/dashboard?tab=2', title: 'Acme — Dashboard' },
+    });
+  });
+
+  test('collapses newlines in every scalar, defuses fence-closing backticks in the outline', () => {
+    const context = parse()({
+      tag: 'div', name: 'Save\n## INJECTED', path: 'body >\n\n# HEADING', role: 'x\ny',
+      attrs: [['aria-label', 'a\nb']], text: 'line\n\nline',
+      outline: '<div>\n```\n# escaped fence\n</div>',
+    })!;
+    expect(context.name).toBe('Save ## INJECTED');
+    expect(context.path).toBe('body > # HEADING');
+    expect(context.role).toBe('x y');
+    expect(context.attrs).toEqual([['aria-label', 'a b']]);
+    expect(context.text).toBe('line line');
+    expect(context.outline).not.toContain('```');
+    expect(context.outline).toContain("'''");
+  });
+
+  test('drops non-allowlisted attributes and unknown keys, keeps the rest', () => {
+    const context = parse()({
+      tag: 'input', attrs: [['value', 'hunter2'], ['onfocus', 'steal()'], ['style', 'x'], ['placeholder', 'Password'], ['data-secret', 's']],
+      innerHTML: '<b>never</b>', fiber: { props: {} },
+    })!;
+    expect(context.attrs).toEqual([['placeholder', 'Password']]);
+    expect('innerHTML' in context).toBe(false);
+    expect('fiber' in context).toBe(false);
+  });
+
+  test('caps every field and sheds the expendable ones under the byte budget', () => {
+    const huge = 'x'.repeat(5000);
+    const context = parse()({ tag: 'div', text: huge, outline: huge, path: huge, classes: Array(30).fill('c'), attrs: Array(30).fill(['title', 't']) })!;
+    expect(context.text!.length).toBeLessThanOrEqual(300);
+    expect(context.classes!.length).toBeLessThanOrEqual(9);
+    expect(context.attrs!.length).toBeLessThanOrEqual(10);
+    expect(new TextEncoder().encode(JSON.stringify(context)).length).toBeLessThanOrEqual(hookModule!.MAX_ELEMENT_CONTEXT_BYTES);
+  });
+
+  test('a tag-less or non-object context is dropped, never fatal to the selection message', () => {
+    expect(parse()(null)).toBeUndefined();
+    expect(parse()('nav')).toBeUndefined();
+    expect(parse()({ id: 'x' })).toBeUndefined();
+    const message = hookModule!.parseBridgeMessage({
+      type: 'plannotator-bridge-selection', text: '[element: Navigation]',
+      rect: { top: 0, left: 0, width: 10, height: 10 }, pinpoint: true, context: 42,
+    }) as { text: string; context?: unknown };
+    expect(message.text).toBe('[element: Navigation]');
+    expect(message.context).toBeUndefined();
+  });
+
+  test('a rect with a non-finite member is dropped whole; children is floored and clamped', () => {
+    const context = parse()({ tag: 'div', rect: { x: 1, y: 2, w: NaN, h: 4, vw: 5, vh: 6 }, children: 3.7 })!;
+    expect(context.rect).toBeUndefined();
+    expect(context.children).toBe(3);
+  });
+});
+
+
+describe.if(hasDom)('HTML hook deletion output', () => {
+  test.each([
+    { optedIn: true },
+    { optedIn: false },
+  ])('a deletion keeps the selection snapshot only when the host opted in (%j)', ({ optedIn }) => {
+    const added: Annotation[] = [];
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mountedRoots.push(root);
+    const actions: { deleteSelection?: () => void } = {};
+    // Not opted in is how HtmlViewer calls the hook without displayedContextAttributes.
+    const capture = optedIn ? () => true : undefined;
+    function Harness() {
+      const iframeRef = useRef<HTMLIFrameElement>(null);
+      const hook = hookModule!.useHtmlAnnotation({
+        iframeRef, mode: 'selection', selectedAnnotationId: null, annotations: [],
+        onAddAnnotation: (ann) => added.push(ann), canCaptureDisplayedContext: capture,
+      });
+      useLayoutEffect(() => { actions.deleteSelection = () => hook.handleAnnotate(AnnotationType.DELETION); }, [hook.handleAnnotate]);
+      return <iframe ref={iframeRef} title="Draft target" />;
+    }
+    act(() => root.render(<Harness />));
+    act(() => window.dispatchEvent(new MessageEvent('message', {
+      source: host.querySelector('iframe')!.contentWindow,
+      data: {
+        type: 'plannotator-bridge-selection', text: 'Empty cart items',
+        rect: { top: 10, left: 10, width: 120, height: 24 }, displayedContext: displayedState('empty'),
+      },
+    })));
+    act(() => actions.deleteSelection!());
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({ type: AnnotationType.DELETION, originalText: 'Empty cart items' });
+    if (optedIn) expect(added[0]!.displayedContext).toEqual(displayedState('empty'));
+    else expect(added[0]).not.toHaveProperty('displayedContext');
   });
 });

@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve } from "node:path";
 
-import type { DiffOption, DiffResult, DiffType, GitContext, GitDiffOptions } from "./review-core";
+import type { DiffOption, DiffResult, DiffSide, DiffType, FileBytesRead, GitContext, GitDiffOptions, RepoFileListing } from "./review-core";
+import { compareRepoPaths } from "./review-core";
 import {
   aggregateWorkspacePatch,
   buildWorkspaceRepoLabels,
@@ -16,7 +17,14 @@ export type WorkspaceDiffType =
   | "workspace-unstaged"
   | "workspace-last";
 
-export type WorkspaceChildVcsType = "git" | "gitbutler" | "jj";
+// The prompt-context types moved to @plannotator/core/review-prompt
+// (browser-safe); re-exported so existing importers keep working unchanged.
+import type {
+  WorkspaceChildVcsType,
+  WorkspacePromptRepoContext,
+  WorkspaceReviewPromptContext,
+} from "@plannotator/core/review-prompt";
+export type { WorkspaceChildVcsType, WorkspacePromptRepoContext, WorkspaceReviewPromptContext };
 
 export interface WorkspaceRepoState {
   id: string;
@@ -60,6 +68,18 @@ export interface WorkspaceReviewRuntime {
     oldPath?: string,
     cwd?: string,
   ): Promise<{ oldContent: string | null; newContent: string | null }>;
+  /** Byte reader for image previews; absent means the preview is unavailable. */
+  getVcsFileBytesForDiff?(
+    diffType: DiffType,
+    defaultBranch: string,
+    filePath: string,
+    oldPath: string | undefined,
+    side: DiffSide,
+    maxBytes: number,
+    cwd?: string,
+  ): Promise<FileBytesRead>;
+  /** The repository at a child's new side (All files); absent means no All files. */
+  listVcsFiles?(diffType: DiffType, defaultBranch: string, cwd?: string): Promise<RepoFileListing | null>;
   canStageFiles(diffType: string, cwd?: string): Promise<boolean>;
   stageFile(diffType: string, filePath: string, cwd?: string): Promise<void>;
   unstageFile(diffType: string, filePath: string, cwd?: string): Promise<void>;
@@ -77,20 +97,6 @@ export interface WorkspaceReviewBuildOptions {
   requestedDiffType?: DiffType | WorkspaceDiffType;
   configuredDiffType?: DiffType;
   hideWhitespace?: boolean;
-}
-
-export interface WorkspacePromptRepoContext {
-  label: string;
-  cwd: string;
-  changed: boolean;
-  vcsType?: WorkspaceChildVcsType;
-  gitRef?: string;
-  error?: string;
-}
-
-export interface WorkspaceReviewPromptContext {
-  root: string;
-  repos: WorkspacePromptRepoContext[];
 }
 
 export interface WorkspaceDiffSnapshot {
@@ -454,10 +460,8 @@ export class WorkspaceReviewSession implements WorkspaceReviewState {
     return normalizeAgentPath(this.root, this.repos, filePath);
   }
 
-  async getFileContents(
-    filePath: string,
-    oldPath?: string,
-  ): Promise<{ oldContent: string | null; newContent: string | null }> {
+  /** Map workspace display paths onto one child repository's diff. */
+  resolveFileTarget(filePath: string, oldPath?: string) {
     const resolved = resolveWorkspaceFilePath(this.repos, filePath);
     if (!resolved) throw new Error("File is not part of this workspace review");
 
@@ -470,13 +474,82 @@ export class WorkspaceReviewSession implements WorkspaceReviewState {
       ?? mapWorkspaceModeToRepoDiffType(this.diffType, resolved.repo.vcsType);
     if (!diffType) throw new Error("VCS context is unavailable for this workspace repository");
 
-    return this.runtime.getVcsFileContentsForDiff(
+    return {
       diffType,
-      resolved.repo.gitContext?.defaultBranch ?? "main",
-      resolved.repoRelativePath,
-      resolvedOld?.repoRelativePath,
-      resolved.repo.cwd,
+      defaultBranch: resolved.repo.gitContext?.defaultBranch ?? "main",
+      filePath: resolved.repoRelativePath,
+      oldPath: resolvedOld?.repoRelativePath,
+      cwd: resolved.repo.cwd,
+    };
+  }
+
+  async getFileContents(
+    filePath: string,
+    oldPath?: string,
+  ): Promise<{ oldContent: string | null; newContent: string | null }> {
+    const target = this.resolveFileTarget(filePath, oldPath);
+    return this.runtime.getVcsFileContentsForDiff(
+      target.diffType,
+      target.defaultBranch,
+      target.filePath,
+      target.oldPath,
+      target.cwd,
     );
+  }
+
+  async getFileBytes(
+    filePath: string,
+    oldPath: string | undefined,
+    side: DiffSide,
+    maxBytes: number,
+  ): Promise<FileBytesRead> {
+    if (!this.runtime.getVcsFileBytesForDiff) return { kind: "unavailable" };
+    const target = this.resolveFileTarget(filePath, oldPath);
+    return this.runtime.getVcsFileBytesForDiff(
+      target.diffType,
+      target.defaultBranch,
+      target.filePath,
+      target.oldPath,
+      side,
+      maxBytes,
+      target.cwd,
+    );
+  }
+
+  /**
+   * Every child repository's files at its new side, folder-prefixed like the
+   * workspace diff (All files). The workspace is live when any child lists its
+   * working tree; a child that cannot be listed is left out.
+   */
+  async listFiles(): Promise<RepoFileListing | null> {
+    const list = this.runtime.listVcsFiles;
+    if (!list) return null;
+    const paths: string[] = [];
+    const diskRoots: Array<{ prefix: string; root: string }> = [];
+    let live = false;
+    let listed = 0;
+    for (const repo of this.repos) {
+      if (!repo.vcsType || !repo.gitContext) continue;
+      const diffType = repo.diffType ?? mapWorkspaceModeToRepoDiffType(this.diffType, repo.vcsType);
+      if (!diffType) continue;
+      const result = await list(diffType, repo.gitContext.defaultBranch, repo.cwd).catch(() => null);
+      if (!result) continue;
+      listed += 1;
+      live ||= result.live;
+      const prefix = `${normalizeWorkspacePath(repo.label)}/`;
+      if (result.live && result.root) diskRoots.push({ prefix, root: result.root });
+      for (const path of result.paths) paths.push(prefix + path);
+    }
+    if (listed === 0) return null;
+    paths.sort(compareRepoPaths);
+    const allWorktree = live;
+    return {
+      paths,
+      revision: allWorktree ? { kind: "worktree", label: "working tree" } : { kind: "commit", label: "the workspace" },
+      live,
+      root: this.root,
+      diskRoots,
+    };
   }
 
   async stageFile(filePath: string, undo?: boolean): Promise<void> {

@@ -15,6 +15,22 @@ const ann = (overrides: Partial<CodeAnnotation> = {}): CodeAnnotation => ({
   ...overrides,
 });
 
+// #2588: an outside tool's context notes are for the reviewer to read, not
+// feedback: the agent never gets its own notes back mixed in with the
+// reviewer's comments, whoever calls the export.
+describe("exportReviewFeedback leaves out context notes", () => {
+  it("exports only the reviewer's comments, and nothing when only notes are left", () => {
+    const note = ann({ id: "n1", source: "why", role: "context", text: "Retries moved here." });
+    const fileNote = ann({ id: "n2", source: "why", role: "context", scope: "file", lineStart: 0, lineEnd: 0, text: "Split from b.ts." });
+    const mine = ann({ id: "mine", text: "Cap the retries." });
+    const output = exportReviewFeedback([note, fileNote, mine]);
+    expect(output).toContain("Cap the retries.");
+    expect(output).not.toContain("Retries moved here.");
+    expect(output).not.toContain("Split from b.ts.");
+    expect(exportReviewFeedback([note, fileNote])).toBe(exportReviewFeedback([]));
+  });
+});
+
 const targetWithoutInlineAnchor = (filePath: string, line: number) => ({
   treePath: 'checkout:0/existing:0',
   entry: 'checkout()',
@@ -94,7 +110,7 @@ describe("exportReviewFeedback", () => {
       }],
     })]);
 
-    expect(result).toContain('## General');
+    expect(result).toContain('## Global comments');
     expect(result).toContain('`checkout()` → `if (authorized)` — `inferred step`');
   });
 
@@ -334,6 +350,16 @@ describe("exportReviewFeedback", () => {
     expect(highlighted).toBeGreaterThan(note);
   });
 
+  it("fences quoted code with more backticks than any run in it, so a ``` line in the code cannot end the quote", () => {
+    const result = exportReviewFeedback([
+      ann({ text: "Fix the example", selectedText: "Example:\n```\nnpm i\n```", originalCode: "a ```` b", suggestedCode: "no ticks" }),
+    ]);
+    expect(result).toContain("**Highlighted text:**\n````\nExample:\n```\nnpm i\n```\n````\n");
+    expect(result).toContain("**Replaces:**\n`````\na ```` b\n`````\n");
+    // Code without a backtick run keeps the three-backtick fence, byte for byte.
+    expect(result).toContain("**Suggested code:**\n```\nno ticks\n```\n");
+  });
+
   it("omits the Highlighted text block when there is no selectedText", () => {
     const result = exportReviewFeedback([ann()]);
     expect(result).not.toContain("**Highlighted text:**");
@@ -462,11 +488,11 @@ describe("exportReviewFeedback", () => {
     expect(result).not.toContain("Review scope: full-stack");
   });
 
-  it("general comments render under a General section, not a file/line group", () => {
+  it("general comments render under a Global comments section, not a file/line group", () => {
     const result = exportReviewFeedback([
       ann({ id: "g", scope: "general", filePath: "", lineStart: 0, lineEnd: 0, text: "the overall approach is off" }),
     ]);
-    expect(result).toContain("## General");
+    expect(result).toContain("## Global comments");
     expect(result).toContain("the overall approach is off");
     // No bogus line heading for a review-level comment.
     expect(result).not.toContain("Line 0");
@@ -478,8 +504,10 @@ describe("exportReviewFeedback", () => {
       ann({ id: "g", scope: "general", filePath: "", lineStart: 0, lineEnd: 0, text: "review-wide note" }),
     ]);
     expect(result).toContain("line issue");
-    expect(result).toContain("## General");
+    expect(result).toContain("## Global comments");
     expect(result).toContain("review-wide note");
+    // Global comments come before the per-file sections.
+    expect(result.indexOf("## Global comments")).toBeLessThan(result.indexOf("line issue"));
   });
 
   it("labels the header with short sha + subject for a commit diff", () => {
@@ -491,6 +519,22 @@ describe("exportReviewFeedback", () => {
     expect(result).toContain("**Diff:** Commit `0123456` — fix: broken widget (diff vs its parent)");
     // Anchor matches the header — no mismatch note.
     expect(result).not.toContain("anchored");
+  });
+
+  it("labels a jj revision by its short change id; git keeps the 7-char sha", () => {
+    const id = "0123456789abcdef0123456789abcdef01234567";
+    const jj = exportReviewFeedback([ann({ commitSha: id })], undefined, {
+      mode: `jj-commit:${id}`,
+      commitSubject: "trim fields",
+      commitShortId: "kmqzsnwp",
+    });
+    expect(jj).toContain("**Diff:** Commit `kmqzsnwp` — trim fields");
+    // The same short id on a git commit is ignored: git labels stay unchanged.
+    const git = exportReviewFeedback([ann({ commitSha: id })], undefined, {
+      mode: `commit:${id}`,
+      commitShortId: "kmqzsnwp",
+    });
+    expect(git).toContain("**Diff:** Commit `0123456`");
   });
 
   it("labels commit-anchored annotations exported under a different diff", () => {
@@ -602,5 +646,36 @@ describe("buildProseFeedback — artifact annotations", () => {
     expect(output).toContain("Hero image — Pin at 25%, 40%");
     expect(output).toContain("Regarding an artifact in the PR description.");
     expect(output).toContain("Crop this more tightly.");
+  });
+});
+
+describe("comments made in a Markdown preview", () => {
+  it("export under their file with the quoted text and where it was in the rendered diff", () => {
+    const output = exportReviewFeedback([
+      ann({
+        id: "md-1",
+        scope: "file",
+        filePath: "docs/guide.md",
+        lineStart: 1,
+        lineEnd: 1,
+        text: "Link the installer page.",
+        markdownPreview: { originalText: "new installer\nfrom the website", view: "diff", diffContext: "removed" },
+      }),
+    ]);
+    expect(output).toContain("## docs/guide.md");
+    expect(output).toContain("> new installer\n> from the website");
+    expect(output).toContain("in removed text");
+    expect(output).toContain("Link the installer page.");
+    // Not presented as an ordinary file comment or a line comment.
+    expect(output).not.toContain("File Comment");
+    expect(output).not.toContain("Line 1");
+  });
+
+  it("say nothing about the section when it was unchanged or made in the whole file", () => {
+    const output = exportReviewFeedback([
+      ann({ id: "md-2", scope: "file", filePath: "docs/guide.md", text: "Fine.", markdownPreview: { originalText: "stays", view: "whole" } }),
+    ]);
+    expect(output).toContain("> stays");
+    expect(output).not.toContain("_(in ");
   });
 });

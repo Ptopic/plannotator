@@ -1,6 +1,8 @@
 import React, { useRef } from 'react';
 import type { Block } from '../../types';
 import { InlineMarkdown } from '../InlineMarkdown';
+import { stripAuthorColor } from '../../utils/authorColor';
+import { sourceLineAttrs } from '../../utils/sourceLineAttrs';
 
 interface TableBlockProps {
   block: Block;
@@ -12,6 +14,7 @@ interface TableBlockProps {
   imageBaseDir?: string;
   onImageClick?: (src: string, alt: string) => void;
   githubRepo?: string;
+  repoHost?: string;
 }
 
 // Parse pipe-delimited markdown table content into headers + rows.
@@ -21,19 +24,29 @@ export const parseTableContent = (content: string): { headers: string[]; rows: s
   const lines = content.split('\n').filter((line) => line.trim());
   if (lines.length === 0) return { headers: [], rows: [] };
 
+  // Trim first: a table nested under a list item arrives indented, and the
+  // outer pipes must be stripped from every row alike, header included.
+  // As on GitHub, a `|` right after a backslash is an escaped pipe, at the end
+  // of a row as in the middle, so `| B\\|` is one cell that renders "B|".
   const parseRow = (line: string): string[] =>
     line
+      .trim()
       .replace(/^\|/, '')
-      .replace(/\|$/, '')
+      .replace(/(?<!\\)\|$/, '') // Strip only an unescaped closing pipe.
       .split(/(?<!\\)\|/)
       .map((cell) => cell.trim().replace(/\\\|/g, '|'));
 
   const headers = parseRow(lines[0]);
+  const separator = lines[1] ? parseRow(lines[1]) : [];
+  // Loose pipe blocks can have no GFM delimiter; keep all their cells.
+  const hasTableDelimiter = separator.length === headers.length &&
+    separator.every((cell) => /^:?-+:?$/.test(cell));
   const rows: string[][] = [];
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i].trim();
-    if (/^[\|\-:\s]+$/.test(line)) continue; // separator row
-    rows.push(parseRow(line));
+    if (i === 1 && /^[\|\-:\s]+$/.test(line)) continue; // separator row
+    const cells = parseRow(line);
+    rows.push(hasTableDelimiter && cells.length > headers.length ? cells.slice(0, headers.length) : cells);
   }
   return { headers, rows };
 };
@@ -48,9 +61,10 @@ const csvEscape = (value: string): string => {
 };
 
 // Build RFC 4180 CSV from pre-parsed headers + rows. The popout uses this
-// directly with TanStack's visible (filter + sort applied) rows.
+// directly with TanStack's visible (filter + sort applied) rows. A coloured
+// cell copies as its words (utils/authorColor).
 export const buildCsvFromRows = (headers: string[], rows: string[][]): string => {
-  const lines = [headers, ...rows].map((row) => row.map(csvEscape).join(','));
+  const lines = [headers, ...rows].map((row) => row.map((cell) => csvEscape(stripAuthorColor(cell))).join(','));
   return lines.join('\n');
 };
 
@@ -61,7 +75,7 @@ export const buildCsvFromRows = (headers: string[], rows: string[][]): string =>
 // parseTableContent unescapes `\|` → `|`, so cells may hold literal pipes.
 // Re-escape on the way out — otherwise the serialized table sprouts extra
 // columns wherever a cell had a pipe.
-const mdCellEscape = (value: string): string => value.replace(/\|/g, '\\|');
+const mdCellEscape = (value: string): string => stripAuthorColor(value).replace(/\|/g, '\\|');
 
 export const buildMarkdownTable = (headers: string[], rows: string[][]): string => {
   const headerLine = `| ${headers.map(mdCellEscape).join(' | ')} |`;
@@ -87,6 +101,7 @@ export const TableBlock: React.FC<TableBlockProps> = ({
   imageBaseDir,
   onImageClick,
   githubRepo,
+  repoHost,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const { headers, rows } = parseTableContent(block.content);
@@ -98,12 +113,14 @@ export const TableBlock: React.FC<TableBlockProps> = ({
   return (
     <div
       ref={containerRef}
-      className="my-4 overflow-x-auto"
+      className="relative my-4"
       data-block-id={block.id}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={onLeave}
+      {...sourceLineAttrs(block)}
     >
-      <table className="min-w-full border-collapse text-sm">
+      <div className="overflow-x-auto">
+      <table className="min-w-full border-collapse text-sm [overflow-wrap:normal]">
         <thead>
           <tr className="border-b border-border">
             {headers.map((header, i) => (
@@ -116,6 +133,7 @@ export const TableBlock: React.FC<TableBlockProps> = ({
                   onOpenCodeFile={onOpenCodeFile}
                   onNavigateAnchor={onNavigateAnchor}
                   githubRepo={githubRepo}
+                  repoHost={repoHost}
                 />
               </th>
             ))}
@@ -134,6 +152,7 @@ export const TableBlock: React.FC<TableBlockProps> = ({
                     onOpenCodeFile={onOpenCodeFile}
                     onNavigateAnchor={onNavigateAnchor}
                     githubRepo={githubRepo}
+                    repoHost={repoHost}
                   />
                 </td>
               ))}
@@ -141,6 +160,7 @@ export const TableBlock: React.FC<TableBlockProps> = ({
           ))}
         </tbody>
       </table>
+      </div>
     </div>
   );
 };

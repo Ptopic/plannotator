@@ -1,6 +1,20 @@
 import { configStore } from './configStore';
 import { SETTINGS } from './settings';
-import { storage } from '../utils/storage';
+import { firstRunGate } from '../utils/firstRunSeen';
+
+export interface ReviewSettingsDiffOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+/** The default-diff choices Settings → Reviews › Files and defaults offers for one VCS. */
+export interface VcsReviewSettingsDescriptor {
+  id: string;
+  label: string;
+  defaultDiffType: string;
+  diffOptions: ReviewSettingsDiffOption[];
+}
 
 /**
  * The ONLY writers for the coupled setting pair (reviewPanelView,
@@ -20,10 +34,17 @@ import { storage } from '../utils/storage';
  * remains the one non-writer that can produce a conflicted pair from a
  * stale config.json; the App-level load reconciler heals that case by
  * calling setReviewPanelView('sections', { recordLastUsed: false }).
+ *
+ * The registry default is 'tree', which any diff type can render, so the pair
+ * only ever needs reconciling for a reviewer who explicitly persisted
+ * 'sections'.
  */
 
-/** Store seam for tests (fresh ConfigStoreForTest); production always uses the singleton. */
-type PanelViewConfigStore = typeof configStore;
+/**
+ * Store seam: tests pass a fresh ConfigStoreForTest; Settings → Reviews passes
+ * the singleton's `get` with its host's writer, so a host routes these writes.
+ */
+type PanelViewConfigStore = Pick<typeof configStore, 'get' | 'set'>;
 
 export function setReviewPanelView(
   view: 'sections' | 'tree',
@@ -33,7 +54,7 @@ export function setReviewPanelView(
   store.set('reviewPanelView', view);
   // An explicit persisted choice also becomes the last-used view — otherwise
   // a stale last-used cookie would immediately shadow what the user just
-  // picked in Settings / the setup dialog. recordLastUsed: false is for
+  // picked in Settings. recordLastUsed: false is for
   // NON-choices: the App self-heal repairs a conflicted persisted pair
   // without any user action, so it must not overwrite the user's memo.
   if (options?.recordLastUsed !== false) {
@@ -47,8 +68,9 @@ export function setReviewPanelView(
 /**
  * The panel view the reviewer has actually persisted, or `undefined` when they
  * never chose one. Distinct from `configStore.get('reviewPanelView')`, which
- * cannot tell a stored choice apart from the built-in default, which is the
- * difference first-run seeding has to respect before it writes over anything.
+ * cannot tell a stored choice apart from the built-in default. Plannotator
+ * itself no longer needs the distinction (nothing seeds this setting any
+ * more); it stays exported for hosts that must not write over a real choice.
  */
 export function getPersistedReviewPanelView(): 'sections' | 'tree' | undefined {
   return SETTINGS.reviewPanelView.fromCookie();
@@ -76,6 +98,32 @@ export function setReviewDefaultDiffType(
   }
 }
 
+/**
+ * The saved default diff for a VCS other than Git (today: Jujutsu), read from
+ * `reviewDefaults[id]`. Git keeps its original `defaultDiffType` setting and
+ * its coupled setter above; a value this VCS does not offer reads as its own
+ * default, never as a Git mode.
+ */
+export function getProviderReviewDefaultDiffType(
+  descriptor: VcsReviewSettingsDescriptor,
+  store: PanelViewConfigStore = configStore,
+): string {
+  const configured = store.get('reviewDefaults')[descriptor.id]?.defaultDiffType;
+  return configured && descriptor.diffOptions.some((option) => option.id === configured)
+    ? configured
+    : descriptor.defaultDiffType;
+}
+
+export function setProviderReviewDefaultDiffType(
+  providerId: string,
+  value: string,
+  store: PanelViewConfigStore = configStore,
+): void {
+  store.set('reviewDefaults', {
+    ...store.get('reviewDefaults'),
+    [providerId]: { defaultDiffType: value },
+  });
+}
 
 /**
  * One-time gate for the auto-mark-viewed notice — the toast that fires the
@@ -85,19 +133,21 @@ export function setReviewDefaultDiffType(
  * meaningful revision can re-show it.
  *
  * It lives beside the setting rather than in the review app because BOTH
- * writers of the setting (Settings > Git here, and the file-list gear in the
+ * writers of the setting (Settings → Reviews here, and the file-list gear in the
  * review app) must consume the gate: someone who found the switch has
  * demonstrably discovered the feature and must never be told about it.
+ *
+ * The server keeps "seen" beside the cookie (#1052, utils/firstRunSeen.ts), so a
+ * browser that keeps no cookies does not show it again.
  */
-const AUTO_VIEWED_NOTICE_SEEN_KEY = 'plannotator-auto-viewed-notice-seen';
-const AUTO_VIEWED_NOTICE_VERSION = '1';
+const autoViewedNoticeGate = firstRunGate('plannotator-auto-viewed-notice-seen', '1');
 
 export function needsAutoViewedNotice(): boolean {
-  return storage.getItem(AUTO_VIEWED_NOTICE_SEEN_KEY) !== AUTO_VIEWED_NOTICE_VERSION;
+  return !autoViewedNoticeGate.seen();
 }
 
 export function markAutoViewedNoticeSeen(): void {
-  storage.setItem(AUTO_VIEWED_NOTICE_SEEN_KEY, AUTO_VIEWED_NOTICE_VERSION);
+  autoViewedNoticeGate.mark();
 }
 
 /**

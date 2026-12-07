@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, test } from 'bun:test';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { LookAndFeelAnnouncementDialog } from './LookAndFeelAnnouncementDialog';
+import { expectFocusOn } from '../../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 let root: Root | null = null;
@@ -19,7 +20,7 @@ async function mountDialog(props: {
     root?.render(
       <LookAndFeelAnnouncementDialog
         isOpen
-        gridEnabled={props.gridEnabled ?? true}
+        gridEnabled={props.gridEnabled ?? false}
         onToggleGrid={props.onToggleGrid ?? (() => {})}
         onDismiss={props.onDismiss ?? (() => {})}
       />,
@@ -51,8 +52,8 @@ describe('LookAndFeelAnnouncementDialog', () => {
     expect(dialog?.textContent).not.toContain('0.20.0');
     expect(dialog?.textContent).not.toContain('release notes');
     expect(dialog?.querySelectorAll('button[aria-pressed]')).toHaveLength(2);
-    expect(option('Grid').getAttribute('aria-pressed')).toBe('true');
-    expect(option('Clean').getAttribute('aria-pressed')).toBe('false');
+    expect(option('Clean').getAttribute('aria-pressed')).toBe('true');
+    expect(option('Grid').getAttribute('aria-pressed')).toBe('false');
   });
 
   test.skipIf(!hasDom)('exposes the real choice and a single completion action', async () => {
@@ -60,13 +61,13 @@ describe('LookAndFeelAnnouncementDialog', () => {
     const onDismiss = mock(() => {});
     await mountDialog({ onToggleGrid, onDismiss });
 
-    await act(async () => option('Clean').click());
-    expect(onToggleGrid).toHaveBeenCalledWith(false);
+    await act(async () => option('Grid').click());
+    expect(onToggleGrid).toHaveBeenCalledWith(true);
 
     const continueButton = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
       .find((button) => button.textContent === 'Continue');
     expect(continueButton).toBeDefined();
-    expect(document.activeElement).toBe(continueButton);
+    expectFocusOn(continueButton, 'the Continue button');
 
     await act(async () => continueButton?.click());
     expect(onDismiss).toHaveBeenCalledTimes(1);
@@ -87,6 +88,6 @@ describe('LookAndFeelAnnouncementDialog', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
     await act(async () => root?.unmount());
     root = null;
-    expect(document.activeElement).toBe(prior);
+    expectFocusOn(prior, 'the button focused before the dialog');
   });
 });

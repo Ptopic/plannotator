@@ -2,7 +2,11 @@ import React from 'react';
 import {
   formatShortcutBindingTokens,
   listScopeShortcuts,
+  resolveShortcutBindings,
+  reviewExplorerShortcuts,
+  reviewMarkdownPreviewShortcuts,
   vimSelectionShortcuts,
+  type ShortcutScopeDefinition,
 } from '../shortcuts';
 import { isMac, modKey, altKey } from '../utils/platform';
 
@@ -88,6 +92,7 @@ const documentViewShortcuts: ShortcutSection = {
   title: 'View',
   shortcuts: [
     { keys: [modKey, '.'], desc: 'Toggle focus mode', hint: 'Collapses the Contents sidebar and the right-hand panel together; press again to restore whatever was open before. Markdown documents only; HTML pages keep their own layout.' },
+    { keys: [modKey, 'E'], desc: 'Toggle edit mode', hint: 'Opens the markdown source editor in place, keeping your scroll position; press again to commit your edits and return to annotating. Markdown documents only; a source-backed document with unsaved changes keeps its two-step discard.' },
   ],
 };
 
@@ -139,6 +144,23 @@ const vimShortcuts: ShortcutSection[] = (() => {
 
   return Array.from(sections, ([title, shortcuts]) => ({ title, shortcuts }));
 })();
+
+/** Sections read from registry scopes (this system's keys), so they cannot drift. */
+function scopeSections(scope: ShortcutScopeDefinition<any>): ShortcutSection[] {
+  const sections = new Map<string, Shortcut[]>();
+  const entries = listScopeShortcuts(scope)
+    .sort((left, right) => (left.displayOrder ?? 0) - (right.displayOrder ?? 0));
+  for (const entry of entries) {
+    const shortcuts = sections.get(entry.section) ?? [];
+    shortcuts.push({
+      keys: formatShortcutBindingTokens(resolveShortcutBindings(entry)[0] ?? ''),
+      desc: entry.description,
+      hint: entry.hint,
+    });
+    sections.set(entry.section, shortcuts);
+  }
+  return Array.from(sections, ([title, shortcuts]) => ({ title, shortcuts }));
+}
 
 const planActionShortcuts: ShortcutSection = {
   title: 'Actions',
@@ -212,6 +234,8 @@ const reviewShortcuts: ShortcutSection[] = [
       { keys: ['Z'], desc: 'Undo collapse', hint: 'Reopens the last collapsed file and scrolls to it' },
     ],
   },
+  ...scopeSections(reviewExplorerShortcuts),
+  ...scopeSections(reviewMarkdownPreviewShortcuts),
   {
     title: 'Annotations',
     shortcuts: [

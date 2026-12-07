@@ -31,9 +31,17 @@ interface RunResult {
   error?: string;
 }
 
+interface ReviewDecision {
+  decision: "approved" | "dismissed" | "annotated";
+  message: string;
+}
+
 interface AnnotateDecision {
   decision: "approved" | "dismissed" | "annotated";
   feedback?: string;
+  /** A Done with nothing to send (#1701): `feedback` is the zero-state
+   *  sentence and nothing is delivered. Absent from an older CLI. */
+  nothingToSend?: boolean;
 }
 
 interface ExitState {
@@ -63,7 +71,7 @@ export default function plannotatorAmpPlugin(amp: PluginAPI) {
       description: "Open Plannotator code review for the current workspace changes.",
     },
     async (ctx) => {
-      const result = await runPlannotator(amp, ctx, ["review"]);
+      const result = await runPlannotator(amp, ctx, ["review", "--json"]);
       await handleReviewResult(ctx, result);
     },
   );
@@ -73,19 +81,19 @@ export default function plannotatorAmpPlugin(amp: PluginAPI) {
     {
       title: "Review changes or PR",
       category: CATEGORY,
-      description: "Open Plannotator code review for local changes, a PR/MR URL, or review arguments.",
+      description: "Open Plannotator code review for local changes, another directory, or a PR/MR URL.",
     },
     async (ctx) => {
       const target = await ctx.ui.input({
         title: "Review changes or PR",
-        helpText: "Leave blank for local git changes, or enter a GitHub PR/GitLab MR URL or review arguments such as --git.",
+        helpText: "Leave blank for local git changes, or enter one directory (quote paths with spaces), a PR/MR URL, or review arguments such as --git or --base <ref> (open against a specific base, session-only).",
         submitButtonText: "Review",
       });
 
       const reviewArgs = parseReviewTargetInput(target);
       if (!reviewArgs) return;
 
-      const result = await runPlannotator(amp, ctx, ["review", ...reviewArgs]);
+      const result = await runPlannotator(amp, ctx, ["review", ...reviewArgs, "--json"]);
       await handleReviewResult(ctx, result);
     },
   );
@@ -163,6 +171,52 @@ export default function plannotatorAmpPlugin(amp: PluginAPI) {
       await handleAnnotateResult(ctx, result, { kind: "message" });
     },
   );
+
+  amp.registerCommand(
+    "plannotator-inbox",
+    {
+      title: "Open Inbox",
+      category: CATEGORY,
+      description: "Open the Plannotator Inbox in the browser and show its address.",
+    },
+    async (ctx) => {
+      // Starts a stopped Inbox in the background, opens it and prints its URL; returns at once.
+      const result = await runPlannotator(amp, ctx, ["inbox", "--open"]);
+      await ctx.ui.notify(inboxOpenedMessage(result));
+    },
+  );
+
+  for (const word of ["off", "on"] as const) {
+    amp.registerCommand(
+      `plannotator-inbox-${word}`,
+      { title: word === "off" ? "Inbox off" : "Inbox on", category: CATEGORY },
+      async (ctx) => {
+        const result = await runPlannotator(amp, ctx, ["inbox", word]);
+        const [notice, ...rest] = result.stdout.trim().split("\n");
+        if (result.error || result.status !== 0 || !notice || rest.length === 0) {
+          await ctx.ui.notify(inboxOpenedMessage(result));
+          return;
+        }
+        await ctx.ui.notify(notice);
+        if (ctx.thread) await ctx.thread.append([{ type: "user-message", content: rest.join("\n") }]);
+      },
+    );
+  }
+}
+
+/** What /plannotator-inbox shows for the CLI's answer. */
+export function inboxOpenedMessage(result: RunResult): string {
+  const url = /https?:\/\/\S+/.exec(result.stdout)?.[0];
+  if (!result.error && result.status === 0 && url) {
+    // The CLI's stderr says why no browser opened (a remote session, a "none" browser).
+    return `Plannotator Inbox: ${url}${result.stderr.trim() ? `\n${result.stderr.trim()}` : ""}`;
+  }
+  const details = [result.error, result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n").trim();
+  if (/unknown inbox option: --open|unknown command/i.test(details)) {
+    return "The plannotator CLI is older than /plannotator-inbox. Update it with `plannotator update`, or run `plannotator inbox` in a terminal.";
+  }
+  const missing = /\bENOENT\b|executable not found|command not found/i.test(details);
+  return `Could not open the Plannotator Inbox.${details ? `\n\n${details}` : ""}${missing ? `\n\nInstall the CLI first: ${INSTALL_URL}` : ""}`;
 }
 
 export function extractTextFromThreadMessage(message: ThreadMessage): string {
@@ -174,21 +228,41 @@ export function extractTextFromThreadMessage(message: ThreadMessage): string {
     .trim();
 }
 
-export function parseAnnotateDecision(raw: string): AnnotateDecision | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return { decision: "dismissed" };
-
+function parseReviewDecision(raw: string): ReviewDecision | null {
   try {
-    const parsed = JSON.parse(trimmed) as Partial<AnnotateDecision>;
+    const parsed = JSON.parse(raw) as Partial<ReviewDecision> | null;
     if (
       parsed &&
+      typeof parsed === "object" &&
       (parsed.decision === "approved" ||
         parsed.decision === "dismissed" ||
-        parsed.decision === "annotated")
+        parsed.decision === "annotated") &&
+      typeof parsed.message === "string"
+    ) {
+      return { decision: parsed.decision, message: parsed.message };
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+function parseAnnotateDecision(raw: string): AnnotateDecision | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<AnnotateDecision> | null;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      (parsed.decision === "approved" ||
+        parsed.decision === "dismissed" ||
+        parsed.decision === "annotated") &&
+      (parsed.feedback === undefined || typeof parsed.feedback === "string")
     ) {
       return {
         decision: parsed.decision,
-        feedback: typeof parsed.feedback === "string" ? parsed.feedback : undefined,
+        feedback: parsed.feedback,
+        ...(parsed.nothingToSend === true && { nothingToSend: true }),
       };
     }
   } catch {
@@ -205,9 +279,12 @@ export function formatAnnotationFeedback(
   // Approved-with-notes carries reviewer guidance in `feedback` (#1092); only
   // dismissed decisions and note-less approvals have nothing to surface.
   if (decision.decision !== "annotated" && decision.decision !== "approved") return null;
+  // A Done with nothing to send carries the zero-state sentence as feedback;
+  // there is nothing for the agent (#1701).
+  if (decision.decision === "annotated" && decision.nothingToSend === true) return null;
 
   const feedback = decision.feedback?.trim();
-  if (!feedback || isNoActionFeedback(feedback)) return null;
+  if (!feedback) return null;
 
   const config = loadPlannotatorConfig();
 
@@ -238,17 +315,6 @@ export function formatAnnotationFeedback(
   return resolveTemplate(template, { feedback });
 }
 
-export function isNoActionFeedback(output: string): boolean {
-  const normalized = output.trim().toLowerCase();
-  return (
-    normalized === "" ||
-    normalized === "review session closed without feedback." ||
-    normalized === "annotation session closed." ||
-    normalized === "approved." ||
-    normalized === "the user approved." ||
-    normalized.includes("has no feedback")
-  );
-}
 
 export function splitCommandArgs(input: string): string[] {
   const args: string[] = [];
@@ -344,13 +410,17 @@ async function getLatestAssistantText(ctx: CommandContext): Promise<string | nul
 async function handleReviewResult(ctx: CommandContext, result: RunResult): Promise<void> {
   if (await notifyFailure(ctx, result, "review")) return;
 
-  const output = result.stdout.trim();
-  if (isNoActionFeedback(output)) {
-    await ctx.ui.notify(output || "Review session closed without feedback.");
+  const decision = parseReviewDecision(result.stdout);
+  if (!decision) {
+    await notifyInvalidStructuredOutput(ctx, result, "review");
+    return;
+  }
+  if (decision.decision === "dismissed") {
+    await ctx.ui.notify(decision.message);
     return;
   }
 
-  await appendFeedback(ctx, output);
+  await appendFeedback(ctx, decision.message);
 }
 
 async function handleAnnotateResult(
@@ -361,7 +431,11 @@ async function handleAnnotateResult(
   if (await notifyFailure(ctx, result, "annotate")) return;
 
   const decision = parseAnnotateDecision(result.stdout);
-  if (decision?.decision === "approved") {
+  if (!decision) {
+    await notifyInvalidStructuredOutput(ctx, result, "annotate");
+    return;
+  }
+  if (decision.decision === "approved") {
     // Approve-with-Notes (#1092): surface the reviewer's notes instead of
     // silently dropping them. A note-less approval keeps the old behavior.
     const feedback = formatAnnotationFeedback(decision, options);
@@ -372,16 +446,14 @@ async function handleAnnotateResult(
     }
     return;
   }
-  if (decision?.decision === "dismissed") {
+  if (decision.decision === "dismissed") {
     await ctx.ui.notify("Annotation session closed.");
     return;
   }
 
-  const feedback = decision
-    ? formatAnnotationFeedback(decision, options)
-    : result.stdout.trim();
+  const feedback = formatAnnotationFeedback(decision, options);
 
-  if (!feedback || isNoActionFeedback(feedback)) {
+  if (!feedback) {
     await ctx.ui.notify("Annotation session closed without feedback.");
     return;
   }
@@ -420,6 +492,34 @@ async function notifyFailure(
   return true;
 }
 
+async function notifyInvalidStructuredOutput(
+  ctx: CommandContext,
+  result: RunResult,
+  mode: "review" | "annotate",
+): Promise<void> {
+  const stderr = result.stderr ? `\n\nCLI stderr:\n${result.stderr}` : "";
+  await ctx.ui.notify(
+    `Plannotator ${mode} returned invalid structured output. Update the Plannotator CLI and reload the Amp plugin: ${INSTALL_URL}\n\nNo decision was delivered to the thread. Captured output is included below so you can recover any feedback manually.\n\nCLI stdout:\n${result.stdout || "(empty stdout)"}${stderr}`,
+  );
+}
+
+/**
+ * Hand the CLI its input on stdin and close it. A CLI that exits before reading it closes the pipe, and Bun reports
+ * the EPIPE by a throw or by a rejected promise from write() or end(); an unhandled one would end Amp's plugin
+ * process. Every step is caught: the CLI's exit code and stderr decide the result. Inline, not shared code: this
+ * file is installed on its own (README).
+ */
+export function writeInputAndCloseQuietly(sink: { write(chunk: string): unknown; end(): unknown }, input: string): void {
+  for (const step of [() => sink.write(input), () => sink.end()]) {
+    try {
+      const result = step();
+      if (result instanceof Promise) result.catch(() => {});
+    } catch {
+      // The CLI already closed its input.
+    }
+  }
+}
+
 async function runPlannotator(
   amp: PluginAPI,
   ctx: CommandContext,
@@ -442,6 +542,7 @@ async function runPlannotator(
       stdin: options.stdin ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
   } catch (error) {
     return {
@@ -452,10 +553,7 @@ async function runPlannotator(
     };
   }
 
-  if (options.stdin && proc.stdin) {
-    proc.stdin.write(options.stdin);
-    proc.stdin.end();
-  }
+  if (options.stdin && proc.stdin) writeInputAndCloseQuietly(proc.stdin, options.stdin);
 
   const exitState: ExitState = { done: false };
   const stdoutPromise = new Response(proc.stdout).text();
@@ -885,6 +983,8 @@ function sleep(ms: number): Promise<void> {
 function detectPlannotatorVersion(command: string[]): string | null {
   try {
     const result = Bun.spawnSync([...command, "--version"], {
+      env: { ...process.env },
+      windowsHide: true,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -940,6 +1040,9 @@ function loadPlannotatorConfig(): PromptConfig {
   }
 }
 
+/** What only Plannotator writes into its data directory (DATA_DIR_MARKERS in packages/shared/data-dir.ts). */
+export const DATA_DIR_MARKERS = ["history", "sessions", "drafts", "inbox", "claude-code-mod", "install-flags.json"] as const;
+
 export function getPlannotatorDataDir(): string {
   const home = homedir();
 
@@ -952,18 +1055,26 @@ export function getPlannotatorDataDir(): string {
     return resolve(value);
   }
 
-  // Legacy-first: an existing ~/.plannotator always wins so current
-  // installs never move. Only when it is absent AND XDG_DATA_HOME is
-  // explicitly set to an absolute path does the XDG location apply.
+  // Legacy-first: an existing ~/.plannotator wins so current installs never
+  // move, unless it is a stray folder (none of Plannotator's data) while the
+  // XDG folder holds the data (#2305). Only when it is absent AND
+  // XDG_DATA_HOME is explicitly set to an absolute path does the XDG
+  // location apply otherwise. A copy of packages/shared/data-dir.ts (this
+  // plugin is one file); tests/data-dir-mirrors.test.ts keeps them equal.
   const legacyDir = join(home, ".plannotator");
-  if (existsSync(legacyDir)) return legacyDir;
-
   const xdgDataHome = process.env.XDG_DATA_HOME?.trim();
-  if (xdgDataHome && isAbsolute(xdgDataHome)) {
-    return join(xdgDataHome, "plannotator");
+  const xdgDir = xdgDataHome && isAbsolute(xdgDataHome) ? join(xdgDataHome, "plannotator") : null;
+
+  if (existsSync(legacyDir)) {
+    if (xdgDir && existsSync(xdgDir) && holdsPlannotatorData(xdgDir) && !holdsPlannotatorData(legacyDir)) return xdgDir;
+    return legacyDir;
   }
 
-  return legacyDir;
+  return xdgDir ?? legacyDir;
+}
+
+function holdsPlannotatorData(dir: string): boolean {
+  return DATA_DIR_MARKERS.some((entry) => existsSync(join(dir, entry)));
 }
 
 function getConfiguredPrompt(

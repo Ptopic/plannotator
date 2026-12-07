@@ -12,6 +12,23 @@ export interface AnnotateOutcome {
   feedback: string;
   exit?: boolean;
   approved?: boolean;
+  /** The editor's Done with nothing to send. Read only by the host result
+   *  record; stdout, `--json` and the strict gate keep `feedback` as is. */
+  nothingToSend?: boolean;
+  /** The submitted annotations; the non-strict `--json` record reports their count. */
+  annotations?: unknown[];
+  /** On an `exit` that keeps the draft: "agent" (host close) or "tab" (the
+   *  gate's tab closed with no decision). Only "tab" reaches `--json`. */
+  closedBy?: "agent" | "tab";
+}
+
+/**
+ * Additive field on a JSON `dismissed` record: the gate's tab closed before
+ * the reviewer decided (client-lease expiry), so nothing was decided and the
+ * draft was kept. A deliberate Close carries nothing extra, as before.
+ */
+export function dismissedClosedByFields(result: AnnotateOutcome): { closedBy?: "tab" } {
+  return result.closedBy === "tab" ? { closedBy: "tab" } : {};
 }
 
 /**
@@ -69,7 +86,7 @@ export function serializeStrictAnnotateResult(
       ...(result.feedback ? { feedback: result.feedback } : {}),
     });
   }
-  if (result.exit) return JSON.stringify({ decision: "dismissed" });
+  if (result.exit) return JSON.stringify({ decision: "dismissed", ...dismissedClosedByFields(result) });
   return JSON.stringify({
     decision: "annotated",
     feedback: result.feedback || "",

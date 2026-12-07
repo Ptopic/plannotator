@@ -108,19 +108,21 @@ describe('shortcuts', () => {
     expect(getShortcut(annotateSettingsShortcutRegistry, 'annotate-sidebar', 'toggleContents')?.description).toBe('Toggle Contents sidebar');
 
     expect(reviewSections.map(section => section.title)).toEqual([
-      'File Navigation',
       'Actions',
       'Search',
       'Layout',
       'File Actions',
+      'File Navigation',
       'History',
+      'Guided Review',
+      'Go to',
+      'Call tree',
       'All-Files View',
-      'Change Navigation',
+      'Markdown Files',
       'Annotations',
       'Suggestion Editor',
       'AI Assistant',
       'PR Comments',
-      'Tour',
     ]);
   });
 
@@ -136,6 +138,58 @@ describe('shortcuts', () => {
         .filter(entry => entry.bindings.includes('Mod+.'))
         .map(entry => `${entry.scopeId}.${entry.actionId}`);
       expect(claimants).toEqual(['document-view.toggleFocusMode']);
+    }
+  });
+
+  // Change navigation (#1543) is N / Shift+N in both review views. `P` is the
+  // Markdown view key, so previous-change must never be P; and with no
+  // cross-scope arbitration a second claimant on either key would double-fire.
+  it('binds next / previous change once, to N and Shift+N, clear of the Markdown P', () => {
+    expect(getShortcut(reviewSettingsShortcutRegistry, 'review-editor', 'nextChange')?.bindings).toEqual(['N']);
+    expect(getShortcut(reviewSettingsShortcutRegistry, 'review-editor', 'prevChange')?.bindings).toEqual(['Shift+N']);
+    const claimants = (binding: string) => listRegistryShortcuts(reviewSettingsShortcutRegistry)
+      .filter(entry => entry.bindings.includes(binding))
+      .map(entry => `${entry.scopeId}.${entry.actionId}`);
+    expect(claimants('N')).toEqual(['review-editor.nextChange']);
+    expect(claimants('Shift+N')).toEqual(['review-editor.prevChange']);
+    expect(claimants('P')).toEqual(['review-markdown-preview.cycleMarkdownView']);
+  });
+
+  // Guided review chapters step on J / K, shared only with the file tree's next / previous file: App draws the file
+  // tree only while the guide is closed and the guide only while it is open, so the two never listen at once. A third
+  // claimant would double-fire (no cross-scope arbitration).
+  it('binds next / previous chapter to J and K, shared only with the file tree', () => {
+    expect(getShortcut(reviewSettingsShortcutRegistry, 'review-guide', 'nextChapter')?.bindings).toEqual(['J']);
+    expect(getShortcut(reviewSettingsShortcutRegistry, 'review-guide', 'prevChapter')?.bindings).toEqual(['K']);
+    const claimants = (binding: string) => listRegistryShortcuts(reviewSettingsShortcutRegistry)
+      .filter(entry => entry.bindings.includes(binding))
+      .map(entry => `${entry.scopeId}.${entry.actionId}`)
+      .sort();
+    expect(claimants('J')).toEqual(['review-file-tree.nextFile', 'review-guide.nextChapter']);
+    expect(claimants('K')).toEqual(['review-file-tree.prevFile', 'review-guide.prevChapter']);
+  });
+
+  // The two HTML-surface chords are the only way back into annotate mode after
+  // Esc and the only keyboard way to the header eye, so they have to reach both
+  // plan registries (the marketing docs page and the help modal read them from
+  // there) and each has to stay a single claimant: the dispatcher has no
+  // cross-scope arbitration, so a second claimant would double-fire and the
+  // toggle would land back where it started.
+  it('binds the HTML annotate and tools chords once on every plan surface', () => {
+    const expected = {
+      toggleAnnotateMode: 'Mod+Shift+A',
+      toggleTools: 'Mod+Shift+X',
+    };
+
+    for (const registry of [planReviewSettingsShortcutRegistry, annotateSettingsShortcutRegistry]) {
+      for (const [actionId, binding] of Object.entries(expected)) {
+        expect(getShortcut(registry, 'html-annotate', actionId)?.bindings).toEqual([binding]);
+
+        const claimants = listRegistryShortcuts(registry)
+          .filter(entry => entry.bindings.includes(binding))
+          .map(entry => `${entry.scopeId}.${entry.actionId}`);
+        expect(claimants).toEqual([`html-annotate.${actionId}`]);
+      }
     }
   });
 
@@ -205,6 +259,62 @@ describe('shortcuts', () => {
     expect(matchesShortcutBinding(spaceEvent, 'Space')).toBe(true);
     expect(matchesShortcutBinding(questionEvent, '?')).toBe(true);
     expect(matchesShortcutBinding(wrongEvent, 'Mod+Enter')).toBe(false);
+  });
+
+  it('fires no shortcut on a key an input method holds, in either shape, and fires on the plain key', () => {
+    const scope = defineShortcutScope({ id: 'ime', title: 'IME', shortcuts: { close: { description: 'Close', bindings: ['Escape'], section: 'S' }, send: { description: 'Send', bindings: ['Mod+Enter'], section: 'S' } } });
+    const cases: Array<[string, Partial<KeyboardEvent>, boolean]> = [
+      ['Escape', { isComposing: true }, false],
+      ['Escape', { keyCode: 229 }, false],
+      ['Escape', { keyCode: 27 }, true],
+      ['Enter', { isComposing: true }, false],
+      ['Enter', { keyCode: 229 }, false],
+      ['Enter', { keyCode: 13 }, true],
+    ];
+    for (const [key, shape, fires] of cases) {
+      const calls: string[] = [];
+      const event = { key, code: key, ctrlKey: key === 'Enter', metaKey: false, shiftKey: false, altKey: false, isComposing: false, keyCode: 0, ...shape, preventDefault: () => {} } as unknown as KeyboardEvent;
+      expect({ key, shape, fired: dispatchShortcutEvent(scope, { close: () => calls.push('close'), send: () => calls.push('send') }, event) }).toEqual({ key, shape, fired: fires });
+      expect(calls.length).toBe(fires ? 1 : 0);
+    }
+  });
+
+  it('matches a letter by its physical key only in a scope that opts in (lettersByCode)', () => {
+    // Russian layout: the E key types у. Off by default, so plan review and code review match as before.
+    const cyrillicE = { key: 'у', code: 'KeyE', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as KeyboardEvent;
+    const plain = defineShortcutScope({ id: 'plain', title: 'Plain', shortcuts: { act: { description: 'Act', bindings: ['E'], section: 'S' } } });
+    const optedIn = defineShortcutScope({ id: 'opted', title: 'Opted', lettersByCode: true, shortcuts: { act: { description: 'Act', bindings: ['E'], section: 'S' } } });
+    const calls: string[] = [];
+    expect(dispatchShortcutEvent(plain, { act: () => calls.push('plain') }, cyrillicE)).toBe(false);
+    expect(dispatchShortcutEvent(optedIn, { act: () => calls.push('opted') }, cyrillicE)).toBe(true);
+    expect(calls).toEqual(['opted']);
+    // A Latin character on another key is that character, opted in or not (AZERTY's A on KeyQ is never Q).
+    const azertyA = { ...cyrillicE, key: 'a', code: 'KeyQ' } as KeyboardEvent;
+    expect(matchesShortcutBinding(azertyA, 'Q', { lettersByCode: true })).toBe(false);
+    expect(matchesShortcutBinding(azertyA, 'A', { lettersByCode: true })).toBe(true);
+  });
+
+  it('lettersByCode never turns punctuation, a dead key or an unidentified key into a letter', () => {
+    const on = { lettersByCode: true };
+    const key = (k: string, code: string, shiftKey = false) => ({ key: k, code, ctrlKey: false, metaKey: false, shiftKey, altKey: false }) as KeyboardEvent;
+    // US Dvorak: `.` on KeyE, `>` (Shift) on KeyE, `;` on KeyZ, `'` on KeyQ.
+    expect(matchesShortcutBinding(key('.', 'KeyE'), 'E', on)).toBe(false);
+    expect(matchesShortcutBinding(key('>', 'KeyE', true), 'Shift+E', on)).toBe(false);
+    expect(matchesShortcutBinding(key(';', 'KeyZ'), 'Z', on)).toBe(false);
+    expect(matchesShortcutBinding(key("'", 'KeyQ'), 'Q', on)).toBe(false);
+    // Hebrew: `/` on KeyQ stays `/` only.
+    expect(matchesShortcutBinding(key('/', 'KeyQ'), 'Q', on)).toBe(false);
+    expect(matchesShortcutBinding(key('/', 'KeyQ'), '/', on)).toBe(true);
+    // AZERTY `,` on KeyM; Colemak `;` on KeyP.
+    expect(matchesShortcutBinding(key(',', 'KeyM'), 'M', on)).toBe(false);
+    expect(matchesShortcutBinding(key(';', 'KeyP'), 'P', on)).toBe(false);
+    // Dead and unidentified keys.
+    expect(matchesShortcutBinding(key('Dead', 'KeyE'), 'E', on)).toBe(false);
+    expect(matchesShortcutBinding(key('Unidentified', 'KeyE'), 'E', on)).toBe(false);
+    // A non-Latin letter still falls back (Hebrew ק on KeyE), and Dvorak's real letters match by character.
+    expect(matchesShortcutBinding(key('ק', 'KeyE'), 'E', on)).toBe(true);
+    expect(matchesShortcutBinding(key('e', 'KeyD'), 'E', on)).toBe(true);
+    expect(matchesShortcutBinding(key('e', 'KeyD'), 'D', on)).toBe(false);
   });
 
   it('dispatches matching registry actions', () => {
@@ -425,5 +535,28 @@ describe('shortcuts', () => {
     }, altGrEvent);
 
     expect(handled).toBe(false);
+  });
+
+  // Rich-text copy is the toolbar's Copy button only (owner's decision on #2191):
+  // Cmd+Option+C is Chrome's Inspect Element key on a Mac, and new shortcuts
+  // need the owner's approval. No surface may bind Alt+C, and Mod+C stays the
+  // one copy binding, described as before.
+  it('registers no keyboard shortcut for rich-text copy', () => {
+    const registries = [
+      planReviewSettingsShortcutRegistry,
+      annotateSettingsShortcutRegistry,
+      reviewSettingsShortcutRegistry,
+    ];
+    const altC = { key: 'c', code: 'KeyC', ctrlKey: true, metaKey: false, shiftKey: false, altKey: true } as KeyboardEvent;
+    const macAltC = { key: 'ç', code: 'KeyC', ctrlKey: false, metaKey: true, shiftKey: false, altKey: true } as KeyboardEvent;
+    for (const registry of registries) {
+      for (const entry of listRegistryShortcuts(registry)) {
+        expect(entry.description.toLowerCase()).not.toContain('rich');
+        for (const binding of entry.bindings) {
+          expect(matchesShortcutBinding(altC, binding)).toBe(false);
+          expect(matchesShortcutBinding(macAltC, binding)).toBe(false);
+        }
+      }
+    }
   });
 });

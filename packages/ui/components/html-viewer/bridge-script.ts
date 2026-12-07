@@ -6,8 +6,11 @@
  * "plannotator-bridge-*" message protocol.
  *
  * This is a string constant — it gets prepended to the iframe's srcdoc.
- * No external dependencies.
+ * Its one import, ./sandboxShim, is a dependency-free string constant as well;
+ * the Pi extension vendors both files (apps/pi-extension/vendor.sh).
  */
+import { SANDBOX_SHIM_SCRIPT } from "./sandboxShim";
+import { LINK_GUARD_FUNCTION } from "./linkGuard";
 
 /**
  * Reads only viewer-namespaced \`--pn-*\` variables (with fallbacks): arbitrary
@@ -59,6 +62,63 @@ export const ANNOTATION_HIGHLIGHT_CSS = `
 body[data-plannotator-pinpoint-cursor],
 body[data-plannotator-pinpoint-cursor] * {
   cursor: crosshair !important;
+}
+/* Armed, body listens for clicks so a tap pins (setTapTarget): no grey flash over the whole page on each tap. */
+body[data-plannotator-pinpoint-cursor] {
+  -webkit-tap-highlight-color: transparent;
+}
+/* A plain click on a link with a real destination follows it while armed
+ * (Cmd/Ctrl-click pins it), so such a link keeps the pointer that says so,
+ * until the modifier is held. A link that goes nowhere (no href, "", "#",
+ * javascript:) is not followed and keeps the crosshair. SVG links may carry
+ * only xlink:href, hence the any-namespace attribute. */
+body[data-plannotator-pinpoint-cursor]:not([data-plannotator-pin-modifier]) :is(a, area)[href]:not([href=""]):not([href="#"]):not([href^="javascript:" i]),
+body[data-plannotator-pinpoint-cursor]:not([data-plannotator-pin-modifier]) :is(a, area)[href]:not([href=""]):not([href="#"]):not([href^="javascript:" i]) *,
+body[data-plannotator-pinpoint-cursor]:not([data-plannotator-pin-modifier]) svg a:not([href])[*|href]:not([*|href=""]):not([*|href="#"]):not([*|href^="javascript:" i]),
+body[data-plannotator-pinpoint-cursor]:not([data-plannotator-pin-modifier]) svg a:not([href])[*|href]:not([*|href=""]):not([*|href="#"]):not([*|href^="javascript:" i]) * {
+  cursor: pointer !important;
+}
+/* Touch, armed: a tap on a link follows it and a press-and-hold pins it for
+ * a comment. iOS's link callout would take that hold, so it is off on links
+ * while armed, once a touch is seen (data-plannotator-touch) or on screens
+ * without hover. The callout is all: link text stays selectable, so a drag
+ * across a link (a trackpad, a touchscreen laptop) still quotes its words.
+ * Only while a hold on a link is in progress (data-plannotator-link-hold,
+ * from its touchstart to its release) is selection off too, so the platform's
+ * long-press does not start a native text selection under the finger. */
+body[data-plannotator-pinpoint-cursor][data-plannotator-touch] :is(a, area),
+body[data-plannotator-pinpoint-cursor][data-plannotator-touch] :is(a, area) *,
+body[data-plannotator-pinpoint-cursor][data-plannotator-touch] svg a,
+body[data-plannotator-pinpoint-cursor][data-plannotator-touch] svg a * {
+  -webkit-touch-callout: none !important;
+}
+@media (hover: none) {
+  body[data-plannotator-pinpoint-cursor] :is(a, area),
+  body[data-plannotator-pinpoint-cursor] :is(a, area) *,
+  body[data-plannotator-pinpoint-cursor] svg a,
+  body[data-plannotator-pinpoint-cursor] svg a * {
+    -webkit-touch-callout: none !important;
+  }
+}
+body[data-plannotator-link-hold] :is(a, area),
+body[data-plannotator-link-hold] :is(a, area) *,
+body[data-plannotator-link-hold] svg a,
+body[data-plannotator-link-hold] svg a * {
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+/* Armed pinpoint over an EMBEDDED local document: the embed is one element
+ * from the outer page's point of view, and the bridge is never injected into a
+ * nested frame, so a click inside it would simply vanish into another document.
+ * Making frames transparent to the pointer while armed is what lets that click
+ * pin the <iframe>/<embed>/<object> itself. Interact (Esc, the header pen or
+ * Mod+Shift+A) restores native interaction inside the embed — which is also
+ * the only state a link inside it can be followed from.
+ * Live-app sessions never set this attribute: they annotate a real app whose
+ * own nested frames belong to it. */
+body[data-plannotator-frame-inert] :is(iframe, frame, embed, object) {
+  pointer-events: none !important;
 }
 @media (prefers-reduced-motion: reduce) {
   [data-plannotator-pinpoint-box].pn-pin-enter {
@@ -219,8 +279,12 @@ body[data-plannotator-vim-focus-owner]:focus {
  * they match by construction; the check exists for hosts that serve the
  * generated `bridge-script.asset.js` separately (`bridgeScriptUrl`), where a
  * cached asset from a previous package version can outlive the parent code.
+ *
+ * 2: link-clicks travel only on the link guard's MessagePort (linkGuard.ts),
+ * offered once per load in a `link-offer` message with that load's key,
+ * never on the window.
  */
-export const BRIDGE_PROTOCOL_VERSION = 1;
+export const BRIDGE_PROTOCOL_VERSION = 2;
 
 export const BRIDGE_SCRIPT = `(function() {
   var PREFIX = 'plannotator-bridge-';
@@ -233,7 +297,18 @@ export const BRIDGE_SCRIPT = `(function() {
   // nested same-origin subframes: only the frame whose parent IS the editor
   // may run.
   var LIVE = window.__plannotatorLiveConfig || null;
-  if (LIVE && (window === window.parent || window.parent !== window.top)) return;
+  // The editor's window. A host whose window frames the app through a
+  // same-origin wrapper page (LIVE.nested: the Inbox, whose own policy names
+  // no proxy port) is the grandparent; everywhere else it is the parent.
+  // (typeof: a harness that runs the bridge with no parent at all gets as far as the shim, as before.)
+  var EDITOR = typeof parent === 'undefined' ? null : LIVE && LIVE.nested ? parent.parent : parent;
+  if (LIVE && (window === window.parent || (LIVE.nested ? window.parent.parent : window.parent) !== window.top || (LIVE.nested && window.parent === window.top))) return;
+  // The sandboxed frame's history and storage, made safe for a page that uses
+  // them as it builds itself (sandboxShim.ts). A no-op when the inline path
+  // already ran it first in <head>.
+  if (!LIVE) {
+${SANDBOX_SHIM_SCRIPT}
+  }
   // The server cannot know which origin form (localhost or 127.0.0.1) the
   // editor tab was opened on, so live outbound messages are posted once per
   // listed editor origin: the browser delivers only the post whose
@@ -250,10 +325,32 @@ export const BRIDGE_SCRIPT = `(function() {
     if (LIVE) {
       msg.token = LIVE.token;
       var origins = LIVE.editorOrigins || [];
-      for (var o = 0; o < origins.length; o++) parent.postMessage(msg, origins[o]);
+      for (var o = 0; o < origins.length; o++) EDITOR.postMessage(msg, origins[o]);
       return;
     }
     parent.postMessage(msg, '*');
+  }
+
+  // --- Links go out through the link guard (linkGuard.ts; never live) ---
+  // A link the person followed moves the host (in the Inbox: to another
+  // thread), so it never rides the window-wide postMessage the page's own
+  // script can forge. The guard runs first in the document (the inline path
+  // injects it before any page script), holds the only port the host takes
+  // links on, and sends on it only while a person's click is being dispatched,
+  // for the link that click is on. The bridge only decides WHETHER a click
+  // follows (Interact, Annotate's pin rules, forms) and hands it to the guard.
+  // On the URL path (bridgeScriptUrl) the guard is installed here, from the
+  // key on this script's tag; there a script the page put before the bridge
+  // in <head> runs first and is not covered.
+  if (!LIVE && !window.__plannotatorLinkGuard) {
+    var guardKey = null;
+    try { guardKey = document.currentScript && document.currentScript.getAttribute('data-plannotator-link-key'); } catch (ex) {}
+    if (guardKey) ${LINK_GUARD_FUNCTION}(guardKey);
+  }
+  var linkGuard = LIVE ? null : window.__plannotatorLinkGuard || null;
+  function sendOnLinkPort(msg, kind) {
+    if (!linkGuard || typeof linkGuard.follow !== 'function') return;
+    try { linkGuard.follow(kind, msg); } catch (ex) {}
   }
   // Page identity for multi-page live sessions: annotations are stamped with
   // the page they were made on, and restore filters to the current page.
@@ -293,7 +390,7 @@ export const BRIDGE_SCRIPT = `(function() {
   // (hostTheme), only viewer-namespaced --pn-* properties may be written to its
   // root, and its class list is never touched.
   window.addEventListener('message', function(e) {
-    if (e.source !== parent) return;
+    if (e.source !== EDITOR) return;
     if (LIVE && (!isEditorOrigin(e.origin) || !e.data || e.data.token !== LIVE.token)) return;
     if (!e.data) return;
     if (e.data.type === PREFIX + 'set-vim-help') {
@@ -320,26 +417,198 @@ export const BRIDGE_SCRIPT = `(function() {
   });
 
   // --- Resize ---
-  var lastHeight = 0;
+  // The last child of el whose bottom margin could collapse through el's
+  // bottom edge: out-of-flow children (display:none, absolute/fixed, floats)
+  // never do, which also skips the bridge's own fixed overlay elements and a
+  // trailing script element.
+  function lastInFlowChild(el) {
+    for (var child = el.lastElementChild; child; child = child.previousElementSibling) {
+      var cs = window.getComputedStyle(child);
+      if (cs.display === 'none' || cs.display === 'contents') continue;
+      if (cs.position === 'absolute' || cs.position === 'fixed') continue;
+      if (cs.float && cs.float !== 'none') continue;
+      return child;
+    }
+    return null;
+  }
+
+  // Height the auto-sized frame needs to show the whole document.
+  // Not body.scrollHeight alone: when body has no top padding or border, a
+  // first child's top margin collapses THROUGH body and moves body's box down
+  // without making it taller (the same holds at the bottom), so the page was
+  // cut short by those margins. Not documentElement.scrollHeight either: it
+  // never reports less than the frame's own viewport, so the frame could grow
+  // but never shrink back, and an html{height:100%} page would pin it at
+  // whatever height it had. Instead body's box is placed in document
+  // coordinates (its top already includes a collapsed top margin), and the
+  // bottom margins that can collapse through body's bottom edge are added by
+  // walking the last in-flow child chain. Nothing here reads the frame's own
+  // height, so the measure cannot feed back on itself.
+  function measureContentHeight() {
+    var body = document.body;
+    var scrollY = window.pageYOffset || 0;
+    var bodyRect = body.getBoundingClientRect();
+    var bottom = Math.max(bodyRect.bottom, bodyRect.top + (body.clientTop || 0) + body.scrollHeight) + scrollY;
+    var el = body;
+    for (var depth = 0; el && depth < 64; depth++) {
+      var cs = window.getComputedStyle(el);
+      var marginBottom = parseFloat(cs.marginBottom) || 0;
+      if (marginBottom > 0) bottom = Math.max(bottom, el.getBoundingClientRect().bottom + scrollY + marginBottom);
+      // A child's bottom margin only collapses through a plain block parent
+      // with no bottom padding or border that does not clip (flex/grid
+      // containers, flow-root and scroll containers keep it inside).
+      if (cs.display !== 'block' && cs.display !== 'list-item') break;
+      if (cs.overflowY && cs.overflowY !== 'visible') break;
+      if ((parseFloat(cs.paddingBottom) || 0) > 0 || (parseFloat(cs.borderBottomWidth) || 0) > 0) break;
+      el = lastInFlowChild(el);
+    }
+    var rootStyle = window.getComputedStyle(document.documentElement);
+    bottom += (parseFloat(rootStyle.paddingBottom) || 0) + (parseFloat(rootStyle.borderBottomWidth) || 0);
+    return Math.max(0, Math.ceil(bottom));
+  }
+
+  // Feedback guard. Content sized by the frame itself (html,body{height:100%},
+  // min-height:100vh, a 100vh section) plus anything around it (a collapsed
+  // margin, body's own margin) always measures taller than the frame, so every
+  // grow would ask for another: the frame would grow forever. The first
+  // measure after the parent applied a GROW we asked for decides: if the page
+  // still overflows by at least as much as it did before the grow, it grew
+  // with the frame, and the frame stays where it is. Later content changes
+  // post as usual (and re-run the check on their own grow). Pure, so the
+  // test can drive it: returns the height to post, or null for none.
+  function nextResizeHeight(state, h, viewport) {
+    var applied = state.awaiting && Math.abs(viewport - state.last) <= 1;
+    if (applied) state.awaiting = false;
+    if (h === state.last) return null;
+    if (applied && state.excess > 0 && h > viewport && h - viewport >= state.excess - 1) {
+      state.last = h; // held: report nothing until the content measures differently
+      return null;
+    }
+    state.excess = h - viewport;
+    state.awaiting = true;
+    state.last = h;
+    return h;
+  }
+
+  var resizeState = { last: 0, excess: 0, awaiting: false };
   function postResize() {
     if (LIVE) return; // live surfaces render full-viewport; the parent ignores height
     if (!document.body) return;
-    var h = document.body.scrollHeight;
-    if (h !== lastHeight) {
-      lastHeight = h;
-      postToParent({ type: PREFIX + 'resize', height: h });
-    }
+    var h = nextResizeHeight(resizeState, measureContentHeight(), window.innerHeight);
+    if (h !== null) postToParent({ type: PREFIX + 'resize', height: h });
   }
   window.addEventListener('load', postResize);
+  // The frame resizing is what tells the guard its last grow was applied.
+  window.addEventListener('resize', postResize, { passive: true });
+
+  // Reports for a host's own controls (HtmlViewer onContentWidth,
+  // onPageScrollUp, onPageTap; the Inbox's size icon on a phone). Opt-in:
+  // nothing here listens or posts until the host asks with set-page-reports,
+  // so a host that never asks gets exactly what it got before.
+  var pageReports = { contentWidth: false, scrollUp: false, tap: false, scale: 1 };
+  var pageReportListeners = { contentWidth: false, motion: false };
+
+  // How wide the page lays out against the frame's own width: a host that can
+  // show the page at another width (the Inbox on a phone: "Desktop size") reads
+  // a page wider than its frame as one made for a wider screen. Posted when
+  // either number changes.
+  var lastContentWidth = '';
+  function postContentWidth() {
+    if (LIVE || !pageReports.contentWidth) return;
+    var root = document.documentElement;
+    if (!root) return;
+    var width = Math.max(root.scrollWidth || 0, document.body ? document.body.scrollWidth || 0 : 0);
+    var viewport = root.clientWidth || window.innerWidth || 0;
+    var key = width + 'x' + viewport;
+    if (key === lastContentWidth) return;
+    lastContentWidth = key;
+    postToParent({ type: PREFIX + 'content-width', width: Math.ceil(width), viewport: Math.ceil(viewport) });
+  }
+
+  // The person scrolling back up, and a tap: a host with a control that fades
+  // over the page shows it again on either. Distances are the person's: on
+  // screen, through the host's scale (a page drawn at 0.3 moves 3 screen px
+  // for 10 of its own). The page or any scroller in it, at least 16 px up in
+  // one go, at most every 200 ms. A tap is a press and a lift within 10 px and
+  // 600 ms, posted with where it landed (the page's own pixels).
+  var scrollTops = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var scrollUpRun = 0;
+  var lastScrollUpPost = 0;
+  function noteScrollForHost(e) {
+    if (LIVE || !pageReports.scrollUp || !scrollTops) return;
+    var t = e.target;
+    var el = t && t.nodeType === 1 ? t : (document.scrollingElement || document.documentElement);
+    if (!el) return;
+    var top = el.scrollTop || 0;
+    var prev = scrollTops.get(el);
+    scrollTops.set(el, top);
+    if (prev === undefined) return;
+    if (top >= prev) { scrollUpRun = 0; return; }
+    scrollUpRun += prev - top;
+    var now = Date.now();
+    if (scrollUpRun * pageReports.scale < 16 || now - lastScrollUpPost < 200) return;
+    scrollUpRun = 0;
+    lastScrollUpPost = now;
+    postToParent({ type: PREFIX + 'page-scroll-up' });
+  }
+  var tapStart = null;
+  function noteTapStart(e) {
+    tapStart = e.isPrimary === false ? null : { x: e.clientX, y: e.clientY, t: Date.now() };
+  }
+  function noteTapEnd(e) {
+    var s = tapStart;
+    tapStart = null;
+    if (LIVE || !pageReports.tap || !s || !e) return;
+    var k = pageReports.scale;
+    if (Math.abs(e.clientX - s.x) * k > 10 || Math.abs(e.clientY - s.y) * k > 10 || Date.now() - s.t > 600) return;
+    postToParent({ type: PREFIX + 'page-tap', y: Math.round(e.clientY) });
+  }
+
+  // The host's set-page-reports: which reports it wants, and how much it
+  // scales the frame on screen. Listeners go on at the first ask and stay
+  // (each report checks its flag), so a repeated ask never stacks them.
+  function setPageReports(data) {
+    var scale = data && data.scale;
+    pageReports.contentWidth = !!data && data.contentWidth === true;
+    pageReports.scrollUp = !!data && data.scrollUp === true;
+    pageReports.tap = !!data && data.tap === true;
+    pageReports.scale = typeof scale === 'number' && isFinite(scale) && scale > 0 ? Math.min(Math.max(scale, 0.05), 20) : 1;
+    if (LIVE) return;
+    if (pageReports.contentWidth && !pageReportListeners.contentWidth) {
+      pageReportListeners.contentWidth = true;
+      window.addEventListener('load', postContentWidth);
+      window.addEventListener('resize', postContentWidth, { passive: true });
+    }
+    if ((pageReports.scrollUp || pageReports.tap) && !pageReportListeners.motion) {
+      pageReportListeners.motion = true;
+      window.addEventListener('scroll', noteScrollForHost, { passive: true, capture: true });
+      window.addEventListener('pointerdown', noteTapStart, { passive: true, capture: true });
+      window.addEventListener('pointercancel', function() { tapStart = null; }, { passive: true, capture: true });
+      window.addEventListener('pointerup', noteTapEnd, { passive: true, capture: true });
+    }
+    if (pageReports.contentWidth) {
+      // A fresh ask always hears the current width, even if it has not changed.
+      lastContentWidth = '';
+      postContentWidth();
+    }
+  }
 
   // --- Selection ---
   var pendingSelection = null;
   var pendingRange = null; // live range for the pending selection (scroll tracking)
+  // The pending text selection's own text, uncapped: what plain-text Copy
+  // writes. Range.toString() would lose the rendered line breaks between
+  // blocks and keep the source indentation.
+  var pendingCopyText = '';
   var pendingPinEl = null; // element pinned by a pinpoint click (outline + scroll tracking)
   var pendingPinAnchor = null; // serialized anchor for the pending pin
   var pendingPinKey = null; // target key for the primary pinpoint target (multi-select)
   var pendingPinLabel = null; // semantic label captured for the primary target
   var pendingPinPoint = null; // normalized {x,y} click point inside the pinned element's rect
+  // A host's restore-draft in flight: stamped on the one selection it posts, so
+  // the parent opens its composer for that draft and no other selection.
+  var restoreDraftId = null;
+  var pendingPinContext = null; // agent-facing element context for the primary target (see buildElementContext)
   var pendingPinViaPinpoint = false; // pinpoint drafts survive scroll-out (see postSelectionRect)
   // Multi-select is ARMED EXPLICITLY by the parent (arm-multi-select), and only
   // when the comment composer owns the draft. The bridge must never accept a
@@ -373,15 +642,47 @@ export const BRIDGE_SCRIPT = `(function() {
   // navigation reach the page untouched. Text drag-selection commenting stays
   // LIVE in both modes (a real drag opens the comment toolbar even in
   // Interact), committed overlay artifacts stay visible in both modes, and
-  // marker buttons keep their own clicks. BOTH surface kinds start ARMED —
-  // Esc (or the header pen) drops to Interact.
-  var annotateModeActive = true;
+  // marker buttons keep their own clicks. The page STARTS in the mode its
+  // host passed in with the bridge (live: the config prelude's startInteract;
+  // srcdoc: data-plannotator-start on this script's tag), so it is already
+  // armed, or already passive, before the parent's first set-annotate-mode.
+  // Armed unless told otherwise, on every load and navigation.
+  var startInteract = false;
+  if (LIVE) {
+    startInteract = LIVE.startInteract === true;
+  } else {
+    try { startInteract = !!document.currentScript && document.currentScript.getAttribute('data-plannotator-start') === 'interact'; } catch (ex) {}
+  }
+  var annotateModeActive = !startInteract;
+  // A native host decides link navigations itself (HtmlViewer hostNavigates).
+  var hostNavigates = false;
+  // Forms and in-page links work as in a tab (the host's opt-in, \`pageNavigation\`).
+  var pageNavigation = false;
+  // WebKit's touch model (iOS, and Playwright's WebKit on Linux) turns a tap
+  // into mouse events and a click only when the tapped element or an ancestor
+  // up to <body> listens for a click; listeners on document and window (all
+  // of the bridge's) do not count. Without this, a tap on plain text while
+  // armed sends no click and pins nothing. So while armed in pinpoint, body
+  // listens (a no-op), and its tap highlight is off: the pin draws its own box.
+  var tapTargetBody = null;
+  function noteTap() {}
+  function setTapTarget(on) {
+    var body = on ? document.body : null;
+    if (body === tapTargetBody) return;
+    if (tapTargetBody) tapTargetBody.removeEventListener('click', noteTap);
+    tapTargetBody = body;
+    if (body) body.addEventListener('click', noteTap);
+  }
   function updatePinpointCursor() {
     if (!document.body) return;
     if (annotateModeActive && currentInputMethod === 'pinpoint') {
       document.body.setAttribute('data-plannotator-pinpoint-cursor', '');
+      if (!LIVE) document.body.setAttribute('data-plannotator-frame-inert', '');
+      setTapTarget(true);
     } else {
       document.body.removeAttribute('data-plannotator-pinpoint-cursor');
+      document.body.removeAttribute('data-plannotator-frame-inert');
+      setTapTarget(false);
     }
   }
   var pinpointHover = null;
@@ -424,6 +725,26 @@ export const BRIDGE_SCRIPT = `(function() {
     return text.slice(0, cut);
   }
 
+  var displayedContextAttributes = [];
+
+  function postWithDisplayedContext(message) {
+    // The parent validates the allowlist and validates the snapshot again.
+    // Cap at the source too, so a long attribute never crosses the frame boundary.
+    if (displayedContextAttributes.length && document.documentElement) {
+      var entries = [];
+      for (var i = 0; i < displayedContextAttributes.length; i++) {
+        var pair = displayedContextAttributes[i];
+        var value = document.documentElement.getAttribute(pair.attribute);
+        if (!value) continue;
+        if (value.length > 160) return postToParent(message);
+        entries.push({ key: pair.key, value: value });
+      }
+      var snapshot = { entries: entries };
+      if (entries.length && ctxBytes(snapshot) <= 2048) message.displayedContext = snapshot;
+    }
+    postToParent(message);
+  }
+
   function handleSelection(modeOverride, extras) {
     var sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) {
@@ -441,7 +762,8 @@ export const BRIDGE_SCRIPT = `(function() {
     }
     skipNextClear = false; // a real text selection happened
     var range = sel.getRangeAt(0);
-    var text = capSelectionText(sel.toString().trim());
+    var fullText = sel.toString().trim();
+    var text = capSelectionText(fullText);
     if (!text) return false;
 
     // A draft now owns the surface: kill the click-to-select hover
@@ -450,6 +772,7 @@ export const BRIDGE_SCRIPT = `(function() {
 
     var rect = range.getBoundingClientRect();
     pendingRange = range;
+    pendingCopyText = fullText;
     pendingSelection = {
       text: text,
       startContainerPath: getNodePath(range.startContainer),
@@ -458,7 +781,7 @@ export const BRIDGE_SCRIPT = `(function() {
       endOffset: range.endOffset
     };
 
-    postToParent({
+    postWithDisplayedContext({
       type: PREFIX + 'selection',
       text: text,
       modeOverride: modeOverride || undefined,
@@ -466,6 +789,15 @@ export const BRIDGE_SCRIPT = `(function() {
       pinpoint: (extras && extras.pinpoint) || undefined,
       targetKey: (extras && extras.targetKey) || undefined,
       targetLabel: (extras && extras.targetLabel) || undefined,
+      context: (extras && extras.context) || undefined,
+      // This bridge answers rich-copy-request for a text selection (the
+      // toolbar's rich-text Copy). Optional and additive: an older bridge
+      // omits it and Copy stays plain text, so no protocol version bump.
+      richCopy: (extras && extras.pinpoint) ? undefined : true,
+      // The quote above was cut to MAX_SELECTION_TEXT: a plain-text copy made
+      // from it alone (no answer to rich-copy-request) says so.
+      textCut: text.length < fullText.length ? true : undefined,
+      restoreId: restoreDraftId || undefined,
       rect: { top: rect.top, left: rect.left, width: rect.width, height: rect.height }
     });
     renderAnnotationOverlay(); // draft selection highlight (overlay-projected)
@@ -509,10 +841,70 @@ export const BRIDGE_SCRIPT = `(function() {
 
   // --- Mark Creation ---
   window.addEventListener('message', function(e) {
-    if (e.source !== parent) return;
+    if (e.source !== EDITOR) return;
     if (LIVE && (!isEditorOrigin(e.origin) || !e.data || e.data.token !== LIVE.token)) return;
     if (!e.data || !e.data.type) return;
     var type = e.data.type;
+
+    // Print this document, not the host's viewport-sized iframe. Live apps
+    // keep their own print behavior; no parent DOM access or sandbox change.
+    if (!LIVE && type === PREFIX + 'print') {
+      window.print();
+      return;
+    }
+
+    if (type === PREFIX + 'set-displayed-context') {
+      var attributes = e.data.attributes;
+      displayedContextAttributes = Array.isArray(attributes) && attributes.length <= 8 ? attributes : [];
+      return;
+    }
+    if (type === PREFIX + 'displayed-context-request') {
+      var contextId = e.data.id;
+      if (typeof contextId === 'string' && contextId.length > 0 && contextId.length <= 64) {
+        postWithDisplayedContext({ type: PREFIX + 'displayed-context', id: contextId });
+      }
+      return;
+    }
+
+    // Copy (rich text) was pressed in the parent: build the pending text
+    // range's markup now (never on selection). A throw or an oversized range
+    // answers without markup, so the parent copies plain text.
+    if (type === PREFIX + 'rich-copy-request') {
+      // Text and markup are each capped at 256 KiB: past it the text is cut
+      // (never at half a surrogate pair) and marked, and the markup is not
+      // built at all (too large for rich text).
+      var copyHtml = '';
+      var copyText = '';
+      var copyTruncated = false;
+      var copyTooLarge = false;
+      try {
+        if (pendingRange && pendingSelection && pendingSelection.startContainerPath) {
+          copyText = pendingCopyText || pendingRange.toString();
+          if (copyText.length > 262144) {
+            var copyCut = 262144;
+            var copyLast = copyText.charCodeAt(copyCut - 1);
+            if (copyLast >= 0xd800 && copyLast <= 0xdbff) copyCut -= 1;
+            copyText = copyText.slice(0, copyCut);
+            copyTruncated = true;
+            copyTooLarge = true;
+          } else {
+            copyHtml = htmlForRange(pendingRange);
+            if (copyHtml.length > 262144) copyTooLarge = true;
+          }
+        }
+      } catch (err) {
+        copyHtml = '';
+      }
+      postToParent({
+        type: PREFIX + 'rich-copy',
+        id: typeof e.data.id === 'string' ? e.data.id : '',
+        html: copyTooLarge ? '' : copyHtml,
+        text: copyText,
+        truncated: copyTruncated,
+        tooLarge: copyTooLarge
+      });
+      return;
+    }
 
     if (type === PREFIX + 'create-mark') {
       var id = e.data.id;
@@ -584,7 +976,21 @@ export const BRIDGE_SCRIPT = `(function() {
       renderAnnotationOverlay();
     }
 
+    else if (type === PREFIX + 'set-structural-anchors') {
+      structuralAnchors = e.data.active === true;
+    }
+
+    else if (type === PREFIX + 'set-markers-above') {
+      var above = e.data.active === true;
+      if (above !== markersAbove) {
+        markersAbove = above;
+        renderAnnotationOverlay();
+      }
+    }
+
     else if (type === PREFIX + 'find-and-mark') {
+      // The host's word that this document is the one the comment was made on (structural anchors).
+      if (e.data.structural === true) structuralAnchors = true;
       var found = restoreAnnotation(
         e.data.id,
         e.data.annotationType || 'comment',
@@ -678,6 +1084,35 @@ export const BRIDGE_SCRIPT = `(function() {
       flashMultiTarget(typeof e.data.key === 'string' ? e.data.key : '');
     }
 
+    else if (type === PREFIX + 'restore-draft') {
+      restoreDraft(e.data);
+    }
+
+    else if (type === PREFIX + 'step-pin') {
+      // A host's Parent or Child (a phone's comment sheet): move the pinned
+      // draft to the element around it, or back in. Re-pins through
+      // annotateElement, so the parent sees an ordinary pinpoint selection.
+      stepPin(e.data.direction === 'child' ? 'child' : 'parent');
+    }
+
+    else if (type === PREFIX + 'reveal-pin') {
+      // A host whose own panel covers the page's lower part (a phone's comment
+      // sheet) shrank the frame: bring the pinned draft back into view.
+      // clearBottom: the panel floats over the frame instead (the Inbox's card).
+      if (pendingPinEl && pendingPinEl.isConnected) {
+        var clearBottom = e.data.clearBottom;
+        if (typeof clearBottom === 'number' && isFinite(clearBottom) && clearBottom > 0) {
+          revealAbove(pendingPinEl, Math.min(clearBottom, window.innerHeight));
+        } else {
+          try { pendingPinEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (ex) {}
+        }
+      }
+    }
+
+    else if (type === PREFIX + 'set-touch-selection') {
+      setTouchSelection(e.data.active === true);
+    }
+
     else if (type === PREFIX + 'scroll-to') {
       // Selecting an annotation scrolls its first resolved target into view
       // and flashes the overlay focus highlight over EVERY rect of EVERY
@@ -685,7 +1120,16 @@ export const BRIDGE_SCRIPT = `(function() {
       // first fragment of a multi-paragraph selection. The optional
       // behavior lets the parent pass its reduced-motion preference across
       // the boundary; absent means smooth, as before.
-      scrollToAnnotation(e.data.id, e.data.behavior === 'auto' ? 'auto' : 'smooth');
+      // clear: a host panel floats over the frame's right side (HtmlViewer
+      // scrollClear); a mark under it goes below it where the page scrolls.
+      scrollToAnnotation(e.data.id, e.data.behavior === 'auto' ? 'auto' : 'smooth', panelClear(e.data.clear));
+    }
+
+    else if (type === PREFIX + 'scroll-to-fragment') {
+      // A linked document opened from an in-page link carried a #fragment.
+      // The srcdoc document has no URL of its own, so the parent cannot set
+      // one: it replays the fragment here once the new document is ready.
+      scrollToLocalFragment(typeof e.data.fragment === 'string' ? e.data.fragment : '');
     }
 
     else if (type === PREFIX + 'focus-mark') {
@@ -712,6 +1156,18 @@ export const BRIDGE_SCRIPT = `(function() {
       }
       updatePinpointCursor(); // cursor affordance is mode-gated: never in Interact
       if (vimEnabled) updateVimUi();
+    }
+
+    else if (type === PREFIX + 'set-host-navigates') {
+      hostNavigates = e.data.active === true;
+    }
+
+    else if (type === PREFIX + 'set-page-navigation') {
+      pageNavigation = e.data.active === true;
+    }
+
+    else if (type === PREFIX + 'set-page-reports') {
+      setPageReports(e.data);
     }
 
     else if (type === PREFIX + 'set-annotate-mode') {
@@ -903,8 +1359,31 @@ export const BRIDGE_SCRIPT = `(function() {
       var svgGroup = node.closest('g');
       if (svgGroup) node = svgGroup;
     }
+    node = preferInertFrameAt(node, x, y);
     node = promoteTinyTarget(node);
     if (node === document.body || node === document.documentElement) return null;
+    return node;
+  }
+
+  // While frames are pointer-transparent (armed pinpoint, srcdoc sessions),
+  // hit-testing passes THROUGH an embedded document to the container painted
+  // behind it — so a click on an embed would pin its wrapper div. The embed is
+  // what the reviewer is pointing at and what the anchor must name, so a point
+  // inside a frame's own rect resolves to that frame. Bounded to the frames
+  // inside the element already resolved, so it costs nothing on ordinary pages.
+  var FRAME_SELECTOR = 'iframe,frame,embed,object';
+  function framesArePointerInert() {
+    return !LIVE && annotateModeActive && currentInputMethod === 'pinpoint';
+  }
+  function preferInertFrameAt(node, x, y) {
+    if (!framesArePointerInert() || !node.querySelectorAll) return node;
+    if (node.matches && node.matches(FRAME_SELECTOR)) return node;
+    var frames = node.querySelectorAll(FRAME_SELECTOR);
+    for (var i = 0; i < frames.length && i < 64; i++) {
+      var r = frames[i].getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return frames[i];
+    }
     return node;
   }
 
@@ -1098,6 +1577,10 @@ export const BRIDGE_SCRIPT = `(function() {
 
   // Floating label naming the element under the cursor (like the markdown overlay).
   var PINPOINT_LABELS = { H1:'Heading', H2:'Heading', H3:'Heading', H4:'Heading', H5:'Heading', H6:'Heading', P:'Paragraph', UL:'List', OL:'List', LI:'List item', A:'Link', BUTTON:'Button', IMG:'Image', TABLE:'Table', THEAD:'Table', TBODY:'Table', TR:'Row', TD:'Cell', TH:'Header cell', SECTION:'Section', NAV:'Navigation', HEADER:'Header', FOOTER:'Footer', ARTICLE:'Article', ASIDE:'Sidebar', BLOCKQUOTE:'Quote', PRE:'Code', CODE:'Code', FIGURE:'Figure', FIGCAPTION:'Caption', MAIN:'Main', FORM:'Form', INPUT:'Input', LABEL:'Label' };
+  // Media kinds name themselves only when the page gives no accessible name:
+  // unlike the semantic tags above, an aria-label on a <video> is a better
+  // label than "Video", and it keeps winning exactly as it did before.
+  var MEDIA_PINPOINT_LABELS = { VIDEO:'Video', AUDIO:'Audio', IFRAME:'Frame', CANVAS:'Canvas' };
 
   var MAX_HOVER_LABEL = 40;
   function truncateLabel(text) {
@@ -1133,6 +1616,8 @@ export const BRIDGE_SCRIPT = `(function() {
     if (known) return known;
     var aria = el.getAttribute && el.getAttribute('aria-label');
     if (aria && aria.trim()) return truncateLabel(aria.trim());
+    var media = MEDIA_PINPOINT_LABELS[el.tagName];
+    if (media) return media;
     var role = el.getAttribute && el.getAttribute('role');
     if (role && role.trim()) return truncateLabel(role.trim());
     var tokens = meaningfulClassTokens(el);
@@ -1176,6 +1661,10 @@ export const BRIDGE_SCRIPT = `(function() {
     return pinpointBoxEl;
   }
   function positionPinpointBox(el) {
+    if (pendingPinHidden(el)) {
+      if (pinpointBoxEl) pinpointBoxEl.style.display = 'none';
+      return;
+    }
     var r = el.getBoundingClientRect();
     var box = getPinpointBoxEl();
     box.style.display = 'block';
@@ -1212,6 +1701,14 @@ export const BRIDGE_SCRIPT = `(function() {
   // changes); shared by mousemove and the scroll/resize reconcile pass.
   // Per-event hit-testing only — never builds the semantic graph.
   function updatePinpointHover(x, y, fallbackNode) {
+    // A link a plain click follows shows no pin outline unless Cmd/Ctrl is
+    // held: the outline always matches what a click there will do.
+    if (!pinModifierHeld && !pendingPinEl && (followableLinkAt(fallbackNode) || followableLinkAt(deepElementFromPoint(x, y)))) {
+      pinpointHover = null;
+      hidePinpointBox();
+      hidePinpointLabel();
+      return;
+    }
     var el = pinpointLeafAt(x, y, fallbackNode);
     // The 25px marker bubble owns clicks over it (they select its comment),
     // so hover must advertise the MARKER's own identity — no annotate box,
@@ -1242,9 +1739,36 @@ export const BRIDGE_SCRIPT = `(function() {
     positionPinpointLabel(el, pinpointHoverLabel(el));
   }
 
+  // Cmd or Ctrl held (the pin modifier): a link under the pointer shows the
+  // pin outline and the crosshair instead of the follow pointer. Read from
+  // the key itself (as the token-hover gate does) and from every pointer
+  // move, so a key pressed with focus outside this frame still counts.
+  var pinModifierHeld = false;
+  function setPinModifier(held) {
+    if (held === pinModifierHeld) return;
+    pinModifierHeld = held;
+    if (document.body) {
+      if (held) document.body.setAttribute('data-plannotator-pin-modifier', '');
+      else document.body.removeAttribute('data-plannotator-pin-modifier');
+    }
+    if (annotateModeActive && currentInputMethod === 'pinpoint' && lastPointer && !(vimEnabled && vimPhase !== 'inactive')) {
+      updatePinpointHover(lastPointer.x, lastPointer.y, lastPointerNode || pinpointHover);
+    }
+  }
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Meta' || e.key === 'Control') setPinModifier(true);
+  }, true);
+  document.addEventListener('keyup', function(e) {
+    if (e.key === 'Meta' || e.key === 'Control') setPinModifier(e.metaKey || e.ctrlKey);
+  }, true);
+  window.addEventListener('blur', function() { setPinModifier(false); });
+
   var lastPointer = null;
+  var lastPointerNode = null;
   document.addEventListener('mousemove', function(e) {
     lastPointer = { x: e.clientX, y: e.clientY };
+    lastPointerNode = e.target && e.target.nodeType === 1 ? e.target : null;
+    if (!!(e.metaKey || e.ctrlKey) !== pinModifierHeld) setPinModifier(!!(e.metaKey || e.ctrlKey));
     updateDragYield(e);
     if (!annotateModeActive) return; // Interact mode: no hover affordances
     if (currentInputMethod !== 'pinpoint') {
@@ -1294,6 +1818,8 @@ export const BRIDGE_SCRIPT = `(function() {
       if (annotateModeActive && currentInputMethod !== 'pinpoint' && lastPointer && !pendingPinEl && !pendingSelection) {
         setHoverHighlight(committedHighlightIdAtCached(lastPointer.x, lastPointer.y));
       }
+      // Before the boxes: it may re-find a replaced target they then follow.
+      reconcilePendingPinVisibility();
       positionMultiTargetBoxes();
       if (pendingPinEl && pendingPinEl.isConnected) {
         positionPinpointBox(pendingPinEl);
@@ -1321,6 +1847,11 @@ export const BRIDGE_SCRIPT = `(function() {
   var MARKER_SPREAD_STEP = 12.5;   // horizontal step for coincident markers
   var MARKER_SPREAD_EDGE = 28.5;   // effective edge clamp while spreading
   var MARKER_ASSOC_TOLERANCE = 16; // clamped point must stay this close to the visible target
+  var MARKER_ABOVE_LIFT = 13;      // markersAbove: the bubble's tail just over the element's top edge
+  // The host's opt-in (set-markers-above): an element's marker sits on its
+  // top edge, above it, at the clicked x, so it never covers a small element
+  // (a chart's bar). Where that is not shown, the clicked point, as always.
+  var markersAbove = false;
   var MAX_HIGHLIGHT_RECTS = 48;    // highlight rects drawn per range target
   var MAX_SYNC_ANNOTATIONS = 512;  // parent-synced numbering entries
 
@@ -1602,6 +2133,10 @@ export const BRIDGE_SCRIPT = `(function() {
       if (!s || !e) return false;
       if (typeof s.isConnected === 'boolean' && !s.isConnected) return false;
       if (typeof e.isConnected === 'boolean' && !e.isConnected) return false;
+      // A page that detaches and re-attaches the node (virtualized lists, e.g. Feishu docs) collapses the
+      // live Range onto the still-connected parent: connected but empty, so treat it as dead
+      // (refreshRecordTargets decides whether it comes back).
+      if (range.collapsed) return false;
       return true;
     } catch (ex) {
       return false;
@@ -1614,6 +2149,15 @@ export const BRIDGE_SCRIPT = `(function() {
   function findTextRange(text, root) {
     var scope = root || document.body;
     if (!text || !scope) return null;
+    var index = indexPageText(scope);
+    var idx = index.buffer.indexOf(text);
+    if (idx === -1) return null;
+    return rangeInPageText(index, idx, idx + text.length);
+  }
+
+  // The scope's text nodes, overlay text skipped, as one string plus where
+  // each node starts in it.
+  function indexPageText(scope) {
     var walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, null);
     var buffer = '';
     var nodes = [];
@@ -1623,9 +2167,11 @@ export const BRIDGE_SCRIPT = `(function() {
       nodes.push({ node: current, start: buffer.length });
       buffer += current.textContent;
     }
-    var idx = buffer.indexOf(text);
-    if (idx === -1) return null;
-    var endIdx = idx + text.length;
+    return { buffer: buffer, nodes: nodes };
+  }
+
+  function rangeInPageText(index, idx, endIdx) {
+    var nodes = index.nodes;
     var startEntry = null;
     var endEntry = null;
     for (var i = 0; i < nodes.length; i++) {
@@ -1643,6 +2189,205 @@ export const BRIDGE_SCRIPT = `(function() {
     } catch (ex) {
       return null;
     }
+  }
+
+  // --- A lost highlight coming back on rebuilt text ---
+  // Pages that build only what is near the screen (virtualized lists, docs
+  // such as Feishu) throw a row's nodes away when it scrolls off and build new
+  // ones when it comes back. The words are the same but the nodes are not, so
+  // identity (rangeAtPlace) cannot bring the highlight back. While in place a
+  // highlight therefore notes where its words sit: the whitespace-free text of
+  // the nearest block around them (widened while that block holds little more
+  // than the quote) as a digest, and the quote's offset in it. Once lost, it
+  // comes back on new nodes only where an occurrence of its words sits at the
+  // same offset in a block with the same text, and only when exactly one
+  // occurrence in the page does: two rows that share the words differ in
+  // their block's text, and two identical rows on the page are ambiguous and
+  // leave it unanchored. The search runs only when a page change added text
+  // containing the quote (noteRevivals), never per scroll frame.
+  var QUOTE_BLOCK_TAGS = /^(P|DIV|LI|SECTION|ARTICLE|MAIN|ASIDE|HEADER|FOOTER|NAV|TD|TH|TR|TABLE|TBODY|THEAD|UL|OL|DL|DT|DD|H1|H2|H3|H4|H5|H6|PRE|BLOCKQUOTE|FIGURE|FIGCAPTION|FORM|FIELDSET|DETAILS|SUMMARY)$/;
+  var QUOTE_CONTEXT_EXTRA = 24; // whitespace-free characters around the quote before the block is wide enough
+  var QUOTE_CONTEXT_LEVELS = 4; // blocks climbed at most
+  var QUOTE_CONTEXT_MAX_TEXT = 20000; // a block wider than this gives no context
+  var QUOTE_CONTEXT_MAX_RAW = 80000; // raw characters past which a block is too wide without reading its words
+  var QUOTE_CANDIDATES_MAX = 64; // occurrences checked; more than this is ambiguous
+
+  function wordsOnly(value) {
+    return String(value).replace(/\\s+/g, '');
+  }
+
+  // A block's whitespace-free text, or null when it is far too wide to give
+  // context (decided on its raw length, before any regex). cache: a Map for
+  // one search, so blocks the candidates share are read once.
+  function blockWords(el, cache) {
+    if (cache && cache.has(el)) return cache.get(el);
+    var raw = el.textContent || '';
+    var words = raw.length > QUOTE_CONTEXT_MAX_RAW ? null : wordsOnly(raw);
+    if (cache) cache.set(el, words);
+    return words;
+  }
+
+  function quoteBlock(node) {
+    var el = node && (node.nodeType === 1 ? node : node.parentElement);
+    var body = document.body;
+    var root = document.documentElement;
+    while (el && el !== body && el !== root && !QUOTE_BLOCK_TAGS.test(el.tagName)) el = el.parentElement;
+    return el && el !== body && el !== root ? el : null;
+  }
+
+  function quoteContext(range, quote, cache) {
+    try {
+      var quoteLength = wordsOnly(quote).length;
+      var block = quoteBlock(range.commonAncestorContainer);
+      if (!block || !quoteLength) return null;
+      var text = blockWords(block, cache);
+      if (text === null) return null;
+      for (var level = 1; level < QUOTE_CONTEXT_LEVELS && text.length - quoteLength < QUOTE_CONTEXT_EXTRA; level++) {
+        var wider = quoteBlock(block.parentElement);
+        if (!wider) break;
+        var widerText = blockWords(wider, cache);
+        if (widerText === null || widerText.length > QUOTE_CONTEXT_MAX_TEXT) break;
+        block = wider;
+        text = widerText;
+      }
+      if (text.length > QUOTE_CONTEXT_MAX_TEXT) return null;
+      var before = document.createRange();
+      before.setStart(block, 0);
+      before.setEnd(range.startContainer, range.startOffset);
+      return { digest: anchorDigest(text), length: text.length, offset: wordsOnly(before.toString()).length };
+    } catch (ex) {
+      return null;
+    }
+  }
+
+  function findQuoteInContext(quote, context) {
+    if (!quote || !context || !document.body) return null;
+    var index = indexPageText(document.body);
+    // Count the occurrences in the page text first: past the cap it is
+    // ambiguous, and no block around any of them is read.
+    var positions = [];
+    var from = 0;
+    for (;;) {
+      var idx = index.buffer.indexOf(quote, from);
+      if (idx === -1) break;
+      if (positions.length === QUOTE_CANDIDATES_MAX) return null;
+      positions.push(idx);
+      from = idx + 1;
+    }
+    // Each block's words, read once for this search and dropped with it.
+    var blocks = typeof Map === 'function' ? new Map() : null;
+    var match = null;
+    for (var n = 0; n < positions.length; n++) {
+      var range = rangeInPageText(index, positions[n], positions[n] + quote.length);
+      var found = range && quoteContext(range, quote, blocks);
+      if (found && found.digest === context.digest && found.length === context.length && found.offset === context.offset) {
+        if (match) {
+          match = null;
+          break;
+        }
+        match = range;
+      }
+    }
+    if (blocks) blocks.clear();
+    return match;
+  }
+
+  // Called with each batch of page mutations: a text target without a live
+  // highlight is marked for one search when the batch added (or rewrote) text
+  // that contains its quote. Per batch that is one textContent read per
+  // mutation (up to REVIVE_TEXT_BUDGET characters) and one indexOf per waiting
+  // target; a quote whose text never comes back costs only those failed
+  // lookups. Whole-document mutations (on <body> or the root) are left to the
+  // existing backoff-gated search.
+  var REVIVE_TEXT_BUDGET = 65536;
+  function noteRevivals(mutations, records) {
+    var waiting = null;
+    for (var r = 0; r < records.length; r++) {
+      var targets = records[r].targets;
+      for (var t = 0; t < targets.length; t++) {
+        var target = targets[t];
+        if (target.kind === 'range' && target.text && !target.revive && !rangeAlive(target.range)) {
+          (waiting || (waiting = [])).push(target);
+        }
+      }
+    }
+    if (!waiting) return;
+    var budget = REVIVE_TEXT_BUDGET;
+    for (var i = 0; i < mutations.length && waiting.length && budget > 0; i++) {
+      var mutation = mutations[i];
+      var host = null;
+      if (mutation.type === 'characterData') host = mutation.target.parentNode || mutation.target;
+      else if (mutation.type === 'childList' && mutation.addedNodes && mutation.addedNodes.length) {
+        // One added element: its own text. Several nodes, or one text node, may
+        // each hold only part of the quote: their parent's text.
+        host = mutation.addedNodes.length === 1 && mutation.addedNodes[0].nodeType === 1
+          ? mutation.addedNodes[0]
+          : mutation.target;
+      }
+      if (!host || host === document.body || host === document.documentElement || isViewerOverlayNode(host)) continue;
+      var text = host.textContent || '';
+      budget -= text.length;
+      for (var w = waiting.length - 1; w >= 0; w--) {
+        if (text.indexOf(waiting[w].text) !== -1) {
+          waiting[w].revive = true;
+          waiting.splice(w, 1);
+        }
+      }
+    }
+  }
+
+  // A search a page change asked for (revive) skips the dead-search gates
+  // and still spends the pass's budget. The first one after the words come
+  // back runs at once; after one fails (text that keeps changing, such as a
+  // ticking "CPU 43%" cell, adds the words in a block that no longer says
+  // the same) the target waits for its own revive backoff and a later page
+  // change (noteReviveResult), and a pass refused only by the backoff asks
+  // for one more pass when it ends.
+  function reviveSearchAllowed(target) {
+    if (!target.revive) return deadSearchAllowed(target);
+    if (target.reviveBackoffUntil) {
+      if (target.reviveFailedGeneration === domGeneration) return false;
+      var wait = target.reviveBackoffUntil - monotonicNow();
+      if (wait > 0) {
+        scheduleReviveRetry(wait);
+        return false;
+      }
+    }
+    if (deadSearchBudget <= 0) {
+      deadSearchSkipped = true;
+      return false;
+    }
+    target.revive = false;
+    return true;
+  }
+
+  // After a revive search: found resets the revive backoff; not found keeps
+  // revive set (a later page change may bring the words back as they were)
+  // and backs off 300ms, doubling to 5s (the dead-search values).
+  function noteReviveResult(target, found) {
+    if (found) {
+      target.revive = false;
+      target.reviveBackoffMs = 0;
+      target.reviveBackoffUntil = 0;
+      return;
+    }
+    target.revive = true;
+    target.reviveFailedGeneration = domGeneration;
+    target.reviveBackoffMs = target.reviveBackoffMs
+      ? Math.min(target.reviveBackoffMs * 2, DEAD_SEARCH_BACKOFF_MAX_MS)
+      : DEAD_SEARCH_BACKOFF_MS;
+    target.reviveBackoffUntil = monotonicNow() + target.reviveBackoffMs;
+  }
+
+  // One timer for all waiting targets: a pass when the backoff that asked
+  // first ends; a target still waiting then asks again.
+  var reviveRetryTimer = 0;
+  function scheduleReviveRetry(wait) {
+    if (reviveRetryTimer) return;
+    reviveRetryTimer = setTimeout(function() {
+      reviveRetryTimer = 0;
+      schedulePinpointReconcile();
+    }, Math.ceil(wait) + 1);
   }
 
   /**
@@ -1695,13 +2440,13 @@ export const BRIDGE_SCRIPT = `(function() {
         }
       }
     }
-    if (!record.targets.length && LIVE) {
-      // Live pages render late (lazy routes, data-dependent trees): a
-      // restore that resolves nothing keeps its record, seeded with
-      // unresolved placeholder targets built from the durable params, so
-      // the mutation-driven reconcile re-acquires them when the elements
-      // appear. Srcdoc documents are static (nothing would ever
-      // re-resolve), so the record is dropped below exactly as before.
+    if (!record.targets.length) {
+      // Pages render late (lazy routes, data-dependent trees) and build
+      // only what is near the screen (virtualized lists, live apps and
+      // HTML files alike): a restore that resolves nothing keeps its
+      // record, seeded with unresolved placeholder targets built from the
+      // durable params, so the mutation-driven reconcile re-acquires them
+      // when their text or elements appear.
       if (anchor) {
         record.targets.push({
           kind: 'element',
@@ -1734,8 +2479,8 @@ export const BRIDGE_SCRIPT = `(function() {
     if (!record.targets.length) {
       // The record is removed (nothing to retry), so the per-pass dead scan
       // cannot see this id: track it separately for the unanchored report.
-      // Live sessions only reach here when the durable params seeded no
-      // placeholder targets at all (nothing will ever re-resolve).
+      // Only reached when the durable params seeded no placeholder targets
+      // at all (nothing will ever re-resolve).
       removeAnnRecord(id);
       restoreFailedIds.add(id);
     }
@@ -1816,14 +2561,127 @@ export const BRIDGE_SCRIPT = `(function() {
     }
   }
 
+  // A text highlight that was in place and is then lost (the page removed its
+  // text node, which collapses the live Range onto the parent, or rewrote the
+  // node's data, which collapses it inside the node) comes back ONLY by
+  // identity: the very same text nodes, connected again and holding exactly
+  // the text they held while it was in place, get the very same offsets back.
+  // That covers pages that detach and re-attach the same nodes (keyed
+  // reordering, a moved subtree, show/hide by removal). Its words found
+  // anywhere else re-anchor it only where they sit in a block with the same
+  // text at the same offset (quoteContext), the one occurrence in the page
+  // that does: two rows can share the words, and a highlight on the other
+  // row would point at words the person did not comment on. Until then it
+  // stays unanchored and is reported so. While in place each pass notes where
+  // it is (notePlace); while lost each pass costs two isConnected reads and
+  // two string compares (rangeAtPlace). After LOST_PLACE_KEEP_MS lost, the
+  // node references are dropped so nodes the page threw away are not kept
+  // alive; the context, which holds no nodes, is kept.
+  var LOST_PLACE_KEEP_MS = 300000;
+
+  // anchored: the record has an anchor; its place only marks that the
+  // highlight was in place (refreshRecordTargets then searches only inside
+  // the anchor element), so no nodes are kept for it.
+  function notePlace(target, anchored) {
+    var place = target.place || (target.place = {
+      startNode: null, startOffset: 0, startText: '', endNode: null, endOffset: 0, endText: '', lostSince: -1,
+      context: null, contextNode: null, contextOffset: -1, contextText: ''
+    });
+    // Where its words sit, worked out again only when the highlight's start
+    // or its node's text changed (not on every pass).
+    if (!anchored) {
+      try {
+        var at = target.range.startContainer;
+        var atText = at.nodeType === 3 ? at.data : '';
+        if (place.contextNode !== at || place.contextOffset !== target.range.startOffset || place.contextText !== atText) {
+          place.context = quoteContext(target.range, target.text);
+          place.contextNode = at;
+          place.contextOffset = target.range.startOffset;
+          place.contextText = atText;
+        }
+      } catch (exContext) {}
+    }
+    place.lostSince = -1;
+    place.startNode = null;
+    place.endNode = null;
+    if (anchored) return;
+    try {
+      var range = target.range;
+      var s = range.startContainer;
+      var e = range.endContainer;
+      // A boundary outside a text node has no text to confirm it by: once
+      // lost, such a highlight stays unanchored.
+      if (s.nodeType !== 3 || e.nodeType !== 3) return;
+      place.startOffset = range.startOffset;
+      place.endOffset = range.endOffset;
+      place.startText = s.data;
+      place.endText = e.data;
+      place.startNode = s;
+      place.endNode = e;
+    } catch (ex) {}
+  }
+
+  function rangeAtPlace(place, quote) {
+    var now = monotonicNow();
+    if (place.lostSince < 0) place.lostSince = now;
+    if (now - place.lostSince > LOST_PLACE_KEEP_MS) {
+      place.startNode = null;
+      place.endNode = null;
+      place.startText = '';
+      place.endText = '';
+    }
+    var s = place.startNode;
+    var e = place.endNode;
+    if (!s || !e) return null;
+    try {
+      if (!s.isConnected || !e.isConnected || s.data !== place.startText || e.data !== place.endText) return null;
+      var range = document.createRange();
+      range.setStart(s, place.startOffset);
+      range.setEnd(e, place.endOffset);
+      // Nodes back in another order give an empty Range: not restored (and
+      // the lost timer keeps running, so the bound still drops them).
+      if (range.collapsed) return null;
+      // Two nodes can come back apart with other content between them: the
+      // Range must still cover exactly the quoted words.
+      if (s !== e && !sameWords(range.toString(), quote)) return null;
+      place.lostSince = -1;
+      return range;
+    } catch (ex) {
+      return null;
+    }
+  }
+
+  // A selection's text and its Range's text differ in whitespace (block
+  // breaks, trimming), so both drop it. A quote capped at MAX_SELECTION_TEXT
+  // (capSelectionText) only has to start the Range's text.
+  function sameWords(rangeText, quote) {
+    var words = String(rangeText).replace(/\\s+/g, '');
+    var quoted = String(quote || '').replace(/\\s+/g, '');
+    if (!quoted) return false;
+    // A quote at the cap was cut short, so it cannot confirm where the highlight ends: refuse.
+    if (String(quote).length >= MAX_SELECTION_TEXT - 1) return false;
+    return words === quoted;
+  }
+
+  function rangeCollapsed(range) {
+    try {
+      return range.collapsed === true;
+    } catch (ex) {
+      return false;
+    }
+  }
+
   // Re-resolve stale live targets from durable data. Element targets
   // re-acquire through their anchor; range targets re-run the text search
-  // (anchor-scoped first). Unresolvable targets stay hidden — never guessed
+  // (anchor-scoped first), except a highlight that was in place and got
+  // lost: without an anchor it comes back only by identity (rangeAtPlace),
+  // with one only from inside the anchor element. Unresolvable targets stay hidden — never guessed
   // — and each failed search is gated by the generation of its last attempt
   // PLUS the wall-clock backoff and per-pass budget above, so they retry
   // only after the document could actually have changed, and never per
   // frame.
   function refreshRecordTargets(record) {
+    var anchored = !!(record.params && record.params.anchor);
     for (var i = 0; i < record.targets.length; i++) {
       var target = record.targets[i];
       if (target.kind === 'element') {
@@ -1833,16 +2691,40 @@ export const BRIDGE_SCRIPT = `(function() {
           noteDeadSearchResult(target, !!target.element);
         }
       } else if (!rangeAlive(target.range)) {
+        // Only a collapse is the loss rangeAtPlace handles. A Range whose nodes
+        // left the document without collapsing (text in a shadow root whose
+        // host was removed) keeps the search below, as before.
+        if (target.place && target.range && !rangeCollapsed(target.range)) target.place = null;
         target.range = null;
-        if (target.text) {
-          if (!deadSearchAllowed(target)) continue;
+        if (target.place && !anchored) {
+          target.place.contextNode = null;
+          target.range = rangeAtPlace(target.place, target.text);
+          if (target.range) {
+            noteReviveResult(target, true);
+          } else if (!target.place.context) {
+            target.revive = false;
+          } else if (target.revive && reviveSearchAllowed(target)) {
+            // Its words came back in new nodes (a rebuilt row): back only
+            // where they sit as they did.
+            deadSearchBudget -= 1;
+            target.range = findQuoteInContext(target.text, target.place.context);
+            noteReviveResult(target, !!target.range);
+          }
+        } else if (target.text) {
+          var reviving = !!target.revive;
+          if (!reviveSearchAllowed(target)) continue;
           var scopeEl = record.params && record.params.anchor
             ? resolveAnchorElement(record.params.anchor)
             : null;
+          // An anchored highlight that was in place searches only inside its
+          // anchor element: never the whole document.
           target.range = (scopeEl && findTextRange(target.text, scopeEl))
-            || findTextRange(target.text, null);
+            || (target.place ? null : findTextRange(target.text, null));
           noteDeadSearchResult(target, !!target.range);
+          if (reviving) noteReviveResult(target, !!target.range);
         }
+      } else {
+        notePlace(target, anchored);
       }
     }
   }
@@ -2433,11 +3315,11 @@ export const BRIDGE_SCRIPT = `(function() {
           var zeroSize = layoutActive() && !(rect.width || 0) && !(rect.height || 0);
           var styleHidden = !zeroSize && targetStyleHidden(el);
           var point = target.point || { x: 0.5, y: 0.5 };
-          var placed = zeroSize || styleHidden ? null : markerViewportPoint(
-            clippedTargetRect(el, rect),
-            rect.left + point.x * (rect.width || 0),
-            rect.top + point.y * (rect.height || 0)
-          );
+          var markerX = rect.left + point.x * (rect.width || 0);
+          var visibleRect = zeroSize || styleHidden ? null : clippedTargetRect(el, rect);
+          var placed = !visibleRect ? null
+            : (markersAbove && markerViewportPoint(visibleRect, markerX, rect.top - MARKER_ABOVE_LIFT))
+              || markerViewportPoint(visibleRect, markerX, rect.top + point.y * (rect.height || 0));
           if (placed && seenRecordElements.indexOf(el) >= 0) placed = null;
           if (placed) {
             seenRecordElements.push(el);
@@ -2538,25 +3420,77 @@ export const BRIDGE_SCRIPT = `(function() {
     }
   }
 
-  function scrollToAnnotation(id, behavior) {
+  function scrollToAnnotation(id, behavior, clear) {
     var record = findAnnRecord(id);
     if (!record) return;
     beginDeadSearchPass(Infinity); // user-initiated one-shot: never budget-starved
+    // A highlight lost with its text looks for its words now, wherever the
+    // page put them back; when they are not built, nothing scrolls.
+    for (var lostIndex = 0; lostIndex < record.targets.length; lostIndex++) {
+      var lost = record.targets[lostIndex];
+      if (lost.kind === 'range' && lost.text && !rangeAlive(lost.range)) lost.revive = true;
+    }
     refreshRecordTargets(record);
     var scrollEl = null;
+    var box = null;
     for (var i = 0; i < record.targets.length && !scrollEl; i++) {
       var target = record.targets[i];
       if (target.kind === 'element' && target.element && target.element.isConnected) {
         scrollEl = target.element;
+        box = scrollEl.getBoundingClientRect();
       } else if (target.kind === 'range' && rangeAlive(target.range)) {
         var node = target.range.startContainer;
         scrollEl = node.nodeType === 1 ? node : node.parentElement;
+        try { box = target.range.getBoundingClientRect(); } catch (ex) { box = null; }
       }
     }
     if (scrollEl) {
-      try { scrollEl.scrollIntoView({ behavior: behavior || 'smooth', block: 'center' }); } catch (ex) {}
+      var by = clear && box ? clearOfPanelBy(box, clear) : null;
+      if (by === null) {
+        try { scrollEl.scrollIntoView({ behavior: behavior || 'smooth', block: 'center' }); } catch (ex) {}
+      } else if (by !== 0) {
+        scrollPageBy(scrollEl, by, behavior || 'smooth');
+      }
     }
     focusAnnotationRecord(id, true);
+  }
+
+  // A host's panel over the frame's right side: { left, top, bottom } in frame
+  // pixels, or null when the message carries none (or a malformed one).
+  function panelClear(value) {
+    if (!value || typeof value !== 'object') return null;
+    var left = value.left, top = value.top, bottom = value.bottom;
+    if (typeof left !== 'number' || typeof top !== 'number' || typeof bottom !== 'number') return null;
+    if (!isFinite(left) || !isFinite(top) || !isFinite(bottom) || bottom <= top) return null;
+    return { left: left, top: top, bottom: bottom };
+  }
+
+  // How far to scroll so a mark is not under the host's panel: null to
+  // centre it as before (it is clear of the panel there, or there is no room
+  // below the panel), 0 to leave it where it is (on screen and clear), else
+  // the distance that puts it just below the panel.
+  function clearOfPanelBy(box, clear) {
+    var shown = window.innerHeight;
+    var under = function (top) { return top < clear.bottom && top + box.height > clear.top; };
+    if (box.right <= clear.left) return null;
+    if (!under((shown - box.height) / 2)) return null;
+    if (box.top >= 0 && box.bottom <= shown && !under(box.top)) return 0;
+    var below = clear.bottom + 16;
+    if (below + box.height > shown - 16) return null;
+    return box.top - below;
+  }
+
+  // Scroll the mark's scrolling ancestors by that distance, as far as each can go.
+  function scrollPageBy(el, by, behavior) {
+    var root = document.scrollingElement;
+    for (var node = el.parentElement; node && by; node = node.parentElement) {
+      if (node !== root && !/auto|scroll/.test(getComputedStyle(node).overflowY)) continue;
+      var before = node.scrollTop;
+      var to = Math.max(0, Math.min(node.scrollHeight - node.clientHeight, before + by));
+      if (to === before) continue;
+      try { node.scrollTo({ top: to, behavior: behavior }); } catch (ex) { node.scrollTop = to; }
+      by -= to - before;
+    }
   }
 
   // --- Element anchors: verified-unique CSS selectors for restoration ---
@@ -2569,7 +3503,86 @@ export const BRIDGE_SCRIPT = `(function() {
 
   function anchorTextSnapshot(el) {
     var text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (!text) return anchorSourceSnapshot(el);
     return text.length > 180 ? text.slice(0, 180) : text;
+  }
+
+  // Media snapshots. An image, video or frame has no text to verify a weak
+  // selector against, but its source says what it shows the way text says
+  // what a paragraph says, and unlike the structure-derived signatures D1
+  // ruled out, two siblings showing different files never share it. The key
+  // is the author's reference to the resource: relative to the document's
+  // base when it lies under it (a host may re-root assets per session, through
+  // a <base> on its own asset route or by rewriting attributes to a session
+  // host), else its root-relative path on the document's own origin (a live
+  // app's proxy port changes per session), else origin and path. The query
+  // and the fragment are part of what a source shows (/_next/image?url=a.jpg,
+  // proto.html?step=2, icons.svg#close), so they count, but only as a digest:
+  // they can carry per-visit state (signed URLs, tokens) that must never be
+  // stored in plain text in an annotation. A source whose query changes per
+  // load therefore does not restore, which fails closed. Inline sources
+  // (data:, blob:) name no resource and get no key.
+  var ANCHOR_SOURCE_PREFIX = 'src:';
+  var ANCHOR_SOURCE_MAX = 176;
+
+  // FNV-1a, 32 bits, as 8 hex digits: an identity check, not a secret.
+  function anchorDigest(value) {
+    var hash = 0x811c9dc5;
+    for (var i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return ('0000000' + hash.toString(16)).slice(-8);
+  }
+
+  function anchorSourceKey(el) {
+    var raw = descRawSource(el);
+    if (!raw || /^(data|blob):/i.test(raw)) return '';
+    var path = raw;
+    var variant = '';
+    var url = null;
+    try { url = new URL(raw, document.baseURI); } catch (ex) {}
+    if (!url || !/^https?:$/i.test(url.protocol)) {
+      var mark = raw.search(/[?#]/);
+      if (mark >= 0) {
+        path = raw.slice(0, mark);
+        variant = raw.slice(mark);
+      }
+    } else {
+      variant = url.search + url.hash;
+      var base = null;
+      try { base = new URL('.', document.baseURI); } catch (ex2) {}
+      if (base && url.origin === base.origin && url.pathname.indexOf(base.pathname) === 0) {
+        path = url.pathname.slice(base.pathname.length);
+      } else if (base && url.origin === base.origin) {
+        path = url.pathname;
+      } else {
+        path = url.origin + url.pathname;
+      }
+    }
+    if (!path) return '';
+    return variant ? path + '?' + anchorDigest(variant) : path;
+  }
+
+  function sourceSnapshotOf(el) {
+    var key = anchorSourceKey(el);
+    if (!key) return '';
+    // A long key keeps its head for readability and a digest of the whole,
+    // so two sources that differ only past the cut never compare equal.
+    if (key.length > ANCHOR_SOURCE_MAX) key = key.slice(0, ANCHOR_SOURCE_MAX - 9) + '~' + anchorDigest(key);
+    return ANCHOR_SOURCE_PREFIX + key;
+  }
+
+  // A source that another element of the same kind shares cannot tell the two
+  // apart, which is the D1 failure again: no snapshot, so no anchor.
+  function anchorSourceSnapshot(el) {
+    var snapshot = sourceSnapshotOf(el);
+    if (!snapshot) return '';
+    var sameKind = document.getElementsByTagName(el.tagName);
+    for (var i = 0; i < sameKind.length; i++) {
+      if (sameKind[i] !== el && sourceSnapshotOf(sameKind[i]) === snapshot) return '';
+    }
+    return snapshot;
   }
 
   function uniquelySelects(selector, el) {
@@ -2664,19 +3677,126 @@ export const BRIDGE_SCRIPT = `(function() {
     return null;
   }
 
+  // --- Structural anchors (opt-in: the parent's set-structural-anchors, or
+  // the flag on its find-and-mark). The host has checked that this document
+  // is, byte for byte, the one the comments were made on (the Inbox: a live
+  // html block's source hash). Only then may an element with no text and no
+  // stable identity be anchored by where it sits: the child index at each
+  // level from the root element down, saved with a signature of the element
+  // (tag, namespace, its own attributes). Restore follows the path and takes
+  // the element ONLY when the signature is exactly the same. It never takes
+  // an element nearby, and a page that builds its DOM differently on each
+  // load fails the check: unanchored. Off (every other host), the rule above
+  // stands: no anchor.
+  var structuralAnchors = false;
+  var STRUCTURE_MAX_DEPTH = 64;
+  var STRUCTURE_MAX_ATTRS = 24;
+  var STRUCTURE_MAX_NAME = 64;
+  var STRUCTURE_MAX_VALUE = 160;
+
+  // The viewer's own overlays are not the page's: they are not counted.
+  function structureChildren(parent) {
+    var out = [];
+    var kids = parent.children || [];
+    for (var i = 0; i < kids.length; i++) {
+      if (!overlayNodes.has(kids[i])) out.push(kids[i]);
+    }
+    return out;
+  }
+
+  function structurePath(el) {
+    var path = [];
+    var current = el;
+    while (current && current !== document.documentElement) {
+      var parent = current.parentElement;
+      if (!parent || path.length >= STRUCTURE_MAX_DEPTH) return null;
+      var index = structureChildren(parent).indexOf(current);
+      if (index < 0) return null;
+      path.unshift(index);
+      current = parent;
+    }
+    return current === document.documentElement && path.length ? path : null;
+  }
+
+  // A long value (a path's d) is kept as a digest and its length.
+  function structureDigest(value) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < value.length; i++) {
+      h ^= value.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16);
+  }
+
+  // Null: an element whose attributes are past the caps gets no anchor
+  // (nothing is cut to fit: a shortened signature could match another).
+  function structureSignature(el) {
+    var list = el.attributes;
+    if (!list) return null;
+    var attrs = [];
+    for (var i = 0; i < list.length; i++) {
+      var name = list[i].name;
+      // The viewer's own marks on the page (the armed cursor on body).
+      if (name.indexOf('data-plannotator-') === 0) continue;
+      if (!name || name.length > STRUCTURE_MAX_NAME || attrs.length >= STRUCTURE_MAX_ATTRS) return null;
+      var value = String(list[i].value);
+      // The keyboard pinpoint's hover class on the element is the viewer's, not the page's.
+      if (name === 'class' && value.indexOf('plannotator-pinpoint-hover') >= 0) {
+        var own = value.split(/\\s+/).filter(function(c) { return c && c !== 'plannotator-pinpoint-hover'; });
+        if (!own.length) continue;
+        value = own.join(' ');
+      }
+      attrs.push(value.length <= STRUCTURE_MAX_VALUE ? [name, value] : [name, structureDigest(value), value.length]);
+    }
+    attrs.sort(function(a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; });
+    return { ns: el.namespaceURI || '', attrs: attrs };
+  }
+
+  function buildAnchorStructure(el) {
+    if (!structuralAnchors || isViewerOverlayNode(el)) return null;
+    var path = structurePath(el);
+    var signature = path && structureSignature(el);
+    if (!signature) return null;
+    return { path: path, ns: signature.ns, attrs: signature.attrs };
+  }
+
+  function resolveAnchorStructure(anchor) {
+    var structure = anchor.structure;
+    if (!structuralAnchors || !structure || typeof structure !== 'object') return null;
+    var path = structure.path;
+    if (!Array.isArray(path) || !path.length || path.length > STRUCTURE_MAX_DEPTH || !Array.isArray(structure.attrs)) return null;
+    var current = document.documentElement;
+    for (var i = 0; i < path.length; i++) {
+      if (typeof path[i] !== 'number') return null;
+      current = structureChildren(current)[path[i]];
+      if (!current) return null;
+    }
+    if (current.tagName.toLowerCase() !== anchor.tagName.toLowerCase()) return null;
+    var signature = structureSignature(current);
+    if (!signature || signature.ns !== structure.ns) return null;
+    if (JSON.stringify(signature.attrs) !== JSON.stringify(structure.attrs)) return null;
+    return current;
+  }
+
   function buildElementAnchor(el) {
     if (!el || el.nodeType !== 1) return null;
     var selector = buildAnchorSelector(el);
     if (!selector) return null;
     var snapshot = anchorTextSnapshot(el);
     // Text-less elements anchor ONLY through a stable-identity rung (#id or
-    // an author-controlled data-* identity attribute). A weak (positional /
-    // class) selector has nothing to verify against — identical siblings
-    // share every structural trait, so any derived signature would validate
-    // the WRONG element after a sibling is inserted or removed. A
-    // wrong-binding anchor is worse than no anchor: ship none and fail
-    // closed (the pin simply doesn't restore).
-    if (!snapshot && !anchorHasStableIdentity(selector, el)) return null;
+    // an author-controlled data-* identity attribute), or, for media, through
+    // a source no other element of its kind shows (anchorSourceSnapshot).
+    // Otherwise a weak (positional / class) selector has nothing to verify
+    // against — identical siblings share every structural trait, so any
+    // derived signature would validate the WRONG element after a sibling is
+    // inserted or removed. A wrong-binding anchor is worse than no anchor:
+    // ship none and fail closed (the pin simply doesn't restore).
+    if (!snapshot && !anchorHasStableIdentity(selector, el)) {
+      // ...unless the host vouches for the document (structural anchors):
+      // then its place and its exact signature, never the selector.
+      var structure = buildAnchorStructure(el);
+      return structure ? { selector: selector, tagName: el.tagName.toLowerCase(), structure: structure } : null;
+    }
     return {
       selector: selector,
       tagName: el.tagName.toLowerCase(),
@@ -2708,6 +3828,28 @@ export const BRIDGE_SCRIPT = `(function() {
 
   function resolveAnchorElement(anchor) {
     if (!anchor || typeof anchor.selector !== 'string' || !anchor.selector || typeof anchor.tagName !== 'string') return null;
+    // A structural anchor resolves by its path and signature or not at all.
+    if (anchor.structure) return resolveAnchorStructure(anchor);
+    return resolveAnchorSelector(anchor) || relocateBySource(anchor);
+  }
+
+  // A media anchor whose selector no longer lands on its element (a sibling
+  // was inserted or removed, a refresh reordered the page) finds it again by
+  // its source, the way a text annotation falls back to searching for its
+  // text. Exactly one element may match: two resolve nothing.
+  function relocateBySource(anchor) {
+    if (typeof anchor.text !== 'string' || anchor.text.indexOf(ANCHOR_SOURCE_PREFIX) !== 0) return null;
+    var found = null;
+    var candidates = document.getElementsByTagName(anchor.tagName);
+    for (var i = 0; i < candidates.length; i++) {
+      if (sourceSnapshotOf(candidates[i]) !== anchor.text) continue;
+      if (found) return null;
+      found = candidates[i];
+    }
+    return found;
+  }
+
+  function resolveAnchorSelector(anchor) {
     var matches;
     try {
       matches = document.querySelectorAll(anchor.selector);
@@ -2728,8 +3870,551 @@ export const BRIDGE_SCRIPT = `(function() {
     return el;
   }
 
+  // --- Element context: a bounded, agent-facing description of a pinpointed
+  // element, captured at click time (only the bridge can see the DOM). It is
+  // purely descriptive and NEVER consulted by restore (that is the anchor's
+  // job): the exported feedback prints it so an agent working in the app's
+  // source can find the element without having the page. Everything here is
+  // page-controlled, so the parent re-validates and re-caps it all at the
+  // trust boundary; this side keeps the wire payload honest.
+  //
+  // Constraints (the "smart" part is that they adapt to the element):
+  // - attributes are an ALLOWLIST (a page cannot add a key); no form values,
+  //   no on* handlers, no style, no script/style/template contents ever;
+  // - href/src URLs lose their query and fragment (tokens live there),
+  //   relative ones included, and data: URIs keep only their media-type
+  //   prefix;
+  // - the outline tries two levels of children, falls back to one, then to a
+  //   per-tag count, whichever first fits CTX_MAX_OUTLINE, so a click on a
+  //   whole <main> costs the same bytes as a click on a chip;
+  // - text is innerText (rendered words, not the DOM soup), word-boundary
+  //   truncated;
+  // - the serialized context stays under a byte budget by shedding the
+  //   expendable fields in a fixed order; tag/id/role/name/page never shed.
+  var CTX_MAX_BYTES = 2048;        // primary target
+  var CTX_MAX_BYTES_EXTRA = 1024;  // each shift-click additional target
+  var CTX_MAX_TEXT = 300;
+  var CTX_MAX_OUTLINE = 600;
+  var CTX_MAX_PATH_SEGMENTS = 8;
+  var CTX_MAX_CLASSES = 8;
+  var CTX_MAX_ATTRS = 10;
+  var CTX_MAX_ATTR_VALUE = 120;
+  var CTX_MAX_CHILDREN = 6;
+  var CONTEXT_ATTRS = ['href', 'src', 'alt', 'title', 'type', 'name', 'role', 'placeholder', 'for', 'target', 'rel',
+    'aria-label', 'aria-labelledby', 'aria-describedby', 'aria-current', 'aria-expanded', 'aria-hidden', 'aria-controls',
+    'data-annotate', 'data-testid', 'data-test', 'data-test-id', 'data-cy', 'data-qa', 'data-component', 'data-id'];
+  var CONTEXT_SKIP_TAGS = { SCRIPT: 1, STYLE: 1, TEMPLATE: 1, NOSCRIPT: 1 };
+  var CONTEXT_IMPLICIT_ROLE = { NAV: 'navigation', MAIN: 'main', HEADER: 'banner', FOOTER: 'contentinfo', ASIDE: 'complementary',
+    ARTICLE: 'article', SECTION: 'region', FORM: 'form', BUTTON: 'button', A: 'link', IMG: 'img', TABLE: 'table', UL: 'list',
+    OL: 'list', LI: 'listitem', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading', H6: 'heading',
+    DIALOG: 'dialog', INPUT: 'textbox', TEXTAREA: 'textbox', SELECT: 'combobox', SUMMARY: 'button', PROGRESS: 'progressbar' };
+  var CONTEXT_LANDMARK_SELECTOR = 'main,nav,header,footer,aside,article,section,form,dialog,[role]';
+
+  // Collapse control characters and whitespace runs; the parent does it again.
+  function ctxCollapse(value, max) {
+    var s = String(value == null ? '' : value).replace(/[\\x00-\\x1f\\x7f]+/g, ' ').replace(/\\s+/g, ' ').trim();
+    return max ? ctxTruncate(s, max) : s;
+  }
+
+  // Word-boundary truncation with an ellipsis, never splitting a surrogate pair.
+  function ctxTruncate(s, max) {
+    if (s.length <= max) return s;
+    var cut = s.lastIndexOf(' ', max - 1);
+    if (cut < max * 0.6) cut = max - 1;
+    var last = s.charCodeAt(cut - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+    return s.slice(0, cut) + '…';
+  }
+
+  function ctxBytes(value) {
+    var json = JSON.stringify(value);
+    try { return new TextEncoder().encode(json).length; } catch (ex) {}
+    try { return unescape(encodeURIComponent(json)).length; } catch (ex2) { return json.length * 2; }
+  }
+
+  // URL attribute values: keep what locates the element in source, drop
+  // what identifies the user. The path survives in every form; the query and
+  // the fragment never do — a relative URL carries the same per-visit state an
+  // absolute one does (session ids, and the implicit-flow tokens that live in
+  // the fragment specifically), so it is scrubbed the same way.
+  function ctxScrubUrl(value) {
+    var v = String(value).trim();
+    if (/^javascript:/i.test(v)) return null;
+    // Srcdoc sessions serve a document's relative assets through the
+    // session's own asset route (/api/html-assets/<token>/<path>). The token
+    // means nothing outside this session; the path after it is the author's
+    // own, relative to the document, which is what an agent can find.
+    if (!LIVE) {
+      var asset = v.match(/^\\/api\\/html-assets\\/[^\\/?#]+\\/([^?#]*)/);
+      if (asset && asset[1]) {
+        // The route percent-encodes each segment; show the name the author
+        // wrote (jane doe.png, not jane%20doe.png). A malformed escape, or one
+        // that decodes to ? or # (which the query scrub below would cut), keeps
+        // the raw text.
+        var authored = asset[1];
+        try {
+          var decoded = decodeURIComponent(authored);
+          if (!/[?#]/.test(decoded)) authored = decoded;
+        } catch (ex) {}
+        v = authored + v.slice(asset[0].length);
+      }
+    }
+    if (/^data:/i.test(v)) {
+      var comma = v.indexOf(',');
+      return (comma > 0 ? v.slice(0, Math.min(comma, 40)) : v.slice(0, 40)) + ',…';
+    }
+    if (/^https?:\\/\\//i.test(v)) {
+      try {
+        var u = new URL(v);
+        return u.origin + u.pathname + (u.search || u.hash ? '?…' : '');
+      } catch (ex) { return ctxTruncate(v, CTX_MAX_ATTR_VALUE); }
+    }
+    var mark = v.search(/[?#]/);
+    if (mark >= 0) return v.slice(0, mark) + '?…';
+    return v;
+  }
+
+  function ctxAttrs(el) {
+    var out = [];
+    if (!el.getAttribute) return out;
+    for (var i = 0; i < CONTEXT_ATTRS.length && out.length < CTX_MAX_ATTRS; i++) {
+      var name = CONTEXT_ATTRS[i];
+      var value = el.getAttribute(name);
+      if (value == null) continue;
+      if (name === 'href' || name === 'src') {
+        value = ctxScrubUrl(value);
+        if (value == null) continue;
+      }
+      out.push([name, ctxCollapse(value, CTX_MAX_ATTR_VALUE)]);
+    }
+    return out;
+  }
+
+  function ctxClasses(el) {
+    var out = [];
+    if (!el.classList) return out;
+    for (var i = 0; i < el.classList.length && out.length < CTX_MAX_CLASSES; i++) {
+      var cls = String(el.classList[i]);
+      if (!cls || isLikelyGeneratedClass(cls)) continue;
+      out.push(ctxTruncate(cls, 48));
+    }
+    if (el.classList.length > out.length && out.length === CTX_MAX_CLASSES) out.push('+' + (el.classList.length - out.length) + ' more');
+    return out;
+  }
+
+  function ctxFirstClass(el) {
+    if (!el.classList) return null;
+    for (var i = 0; i < el.classList.length; i++) {
+      var cls = String(el.classList[i]);
+      if (cls && !isLikelyGeneratedClass(cls)) return ctxTruncate(cls, 48);
+    }
+    return null;
+  }
+
+  function ctxRole(el) {
+    var explicit = el.getAttribute && el.getAttribute('role');
+    if (explicit && explicit.trim()) return ctxCollapse(explicit, 32);
+    if (el.tagName === 'A' && !(el.getAttribute && el.getAttribute('href'))) return null;
+    return CONTEXT_IMPLICIT_ROLE[el.tagName] || null;
+  }
+
+  function ctxText(el) {
+    var raw = typeof el.innerText === 'string' && el.innerText ? el.innerText : (el.textContent || '');
+    return ctxCollapse(raw, CTX_MAX_TEXT);
+  }
+
+  // Accessible name, in the practical order: aria-label, aria-labelledby,
+  // alt, title, a <label for>, then the element's own short text.
+  function ctxName(el) {
+    if (!el.getAttribute) return null;
+    var aria = el.getAttribute('aria-label');
+    if (aria && aria.trim()) return ctxCollapse(aria, 120);
+    var by = el.getAttribute('aria-labelledby');
+    if (by && by.trim()) {
+      var ids = by.trim().split(/\\s+/);
+      var parts = [];
+      for (var i = 0; i < ids.length && i < 4; i++) {
+        var ref = document.getElementById(ids[i]);
+        if (ref) parts.push(ref.textContent || '');
+      }
+      var joined = ctxCollapse(parts.join(' '), 120);
+      if (joined) return joined;
+    }
+    var alt = el.getAttribute('alt');
+    if (alt && alt.trim()) return ctxCollapse(alt, 120);
+    var title = el.getAttribute('title');
+    if (title && title.trim()) return ctxCollapse(title, 120);
+    if (el.id && typeof CSS !== 'undefined' && CSS.escape) {
+      var label = null;
+      try { label = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); } catch (ex) {}
+      if (label) {
+        var labelText = ctxCollapse(label.textContent, 120);
+        if (labelText) return labelText;
+      }
+    }
+    var own = ctxCollapse(el.textContent, 120);
+    return own && own.length <= 80 ? own : null;
+  }
+
+  // One path segment: tag, then the strongest cheap identity it carries, and
+  // a position only when a same-tag sibling would otherwise read the same.
+  function ctxSegment(el) {
+    var seg = el.tagName.toLowerCase();
+    if (el.id) return seg + '#' + ctxCollapse(el.id, 60);
+    var cls = ctxFirstClass(el);
+    if (cls) seg += '.' + cls;
+    var hook = el.getAttribute && (el.getAttribute('data-testid') || el.getAttribute('data-component'));
+    if (hook) seg += '[' + (el.getAttribute('data-testid') ? 'data-testid' : 'data-component') + '="' + ctxCollapse(hook, 40) + '"]';
+    // A position only when a same-tag sibling would read identically (same
+    // first class, same hook): p.beta among p.alpha / p.gamma needs none,
+    // the fourth of forty identical <li class="row"> does.
+    var parent = el.parentElement;
+    if (parent) {
+      var same = 0;
+      var index = 0;
+      var typeIndex = 0;
+      var typeCount = 0;
+      for (var i = 0; i < parent.children.length; i++) {
+        var sibling = parent.children[i];
+        if (sibling.tagName !== el.tagName) continue;
+        typeCount++;
+        if (sibling === el) typeIndex = typeCount;
+        if (sibling.id) continue;
+        if (ctxFirstClass(sibling) === cls && !!(sibling.getAttribute && (sibling.getAttribute('data-testid') || sibling.getAttribute('data-component'))) === !!hook) {
+          same++;
+          if (sibling === el) index = same;
+        }
+      }
+      if (same > 1) seg += ':nth-of-type(' + typeIndex + ')';
+    }
+    return seg;
+  }
+
+  function ctxPath(el) {
+    var parts = [];
+    var current = el;
+    while (current && current.nodeType === 1 && current !== document.documentElement) {
+      if (parts.length >= CTX_MAX_PATH_SEGMENTS) { parts.unshift('…'); break; }
+      parts.unshift(ctxSegment(current));
+      if (current === document.body) break;
+      current = current.parentElement;
+    }
+    return parts.join(' > ');
+  }
+
+  function ctxIsSkipped(node) {
+    return !node || node.nodeType !== 1 || CONTEXT_SKIP_TAGS[node.tagName] || isViewerOverlayNode(node);
+  }
+
+  function ctxElementChildren(el) {
+    var kids = [];
+    for (var i = 0; i < el.children.length; i++) {
+      if (!ctxIsSkipped(el.children[i])) kids.push(el.children[i]);
+    }
+    return kids;
+  }
+
+  function ctxTagCounts(nodes) {
+    var counts = {};
+    var order = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var tag = nodes[i].tagName.toLowerCase();
+      if (!counts[tag]) { counts[tag] = 0; order.push(tag); }
+      counts[tag]++;
+    }
+    var out = [];
+    for (var j = 0; j < order.length && j < 4; j++) out.push(order[j] + '×' + counts[order[j]]);
+    if (order.length > 4) out.push('…');
+    return out.join(', ');
+  }
+
+  function ctxAttrString(pairs) {
+    var s = '';
+    for (var i = 0; i < pairs.length; i++) s += ' ' + pairs[i][0] + '="' + pairs[i][1].replace(/"/g, '&quot;') + '"';
+    return s;
+  }
+
+  // id and up to four author classes on an opening tag: the grep keys, first.
+  function ctxIdentityString(el) {
+    var s = '';
+    if (el.id) s += ' id="' + ctxCollapse(el.id, 60) + '"';
+    var classes = [];
+    if (el.classList) {
+      for (var i = 0; i < el.classList.length && classes.length < 4; i++) {
+        var cls = String(el.classList[i]);
+        if (cls && !isLikelyGeneratedClass(cls)) classes.push(ctxTruncate(cls, 48));
+      }
+    }
+    if (classes.length) s += ' class="' + classes.join(' ') + '"';
+    return s;
+  }
+
+  // A child rendered inside the outline: its tag with one identity hook, its
+  // own short text when it has no element children, an ellipsis otherwise.
+  function ctxChildTag(child, depth) {
+    var tag = child.tagName.toLowerCase();
+    var open = '<' + tag;
+    if (child.id) open += ' id="' + ctxCollapse(child.id, 60) + '"';
+    else {
+      var cls = ctxFirstClass(child);
+      if (cls) open += ' class="' + cls + '"';
+    }
+    var hook = child.getAttribute && child.getAttribute('data-testid');
+    if (hook) open += ' data-testid="' + ctxCollapse(hook, 40) + '"';
+    if (tag === 'a' && child.getAttribute('href')) {
+      var href = ctxScrubUrl(child.getAttribute('href'));
+      if (href) open += ' href="' + ctxCollapse(href, 60) + '"';
+    }
+    open += '>';
+    var kids = ctxElementChildren(child);
+    if (!kids.length) {
+      var own = ctxCollapse(child.textContent, 40);
+      return open + own + '</' + tag + '>';
+    }
+    if (depth <= 1) {
+      var leafText = ctxCollapse(child.textContent, 40);
+      return open + (leafText || '…') + '</' + tag + '>';
+    }
+    var lines = [open];
+    var shown = kids.slice(0, CTX_MAX_CHILDREN);
+    for (var i = 0; i < shown.length; i++) lines.push('  ' + ctxChildTag(shown[i], depth - 1));
+    if (kids.length > shown.length) lines.push('  <!-- +' + (kids.length - shown.length) + ' more: ' + ctxTagCounts(kids.slice(shown.length)) + ' -->');
+    lines.push('</' + tag + '>');
+    return lines.join('\\n');
+  }
+
+  function ctxOutlineAtDepth(el, attrs, kids, depth) {
+    var tag = el.tagName.toLowerCase();
+    var open = '<' + tag + ctxIdentityString(el) + ctxAttrString(attrs) + '>';
+    if (!kids.length) {
+      var own = ctxCollapse(el.textContent, 80);
+      return open + own + '</' + tag + '>';
+    }
+    if (depth <= 0) return open + '<!-- ' + kids.length + ' children: ' + ctxTagCounts(kids) + ' -->' + '</' + tag + '>';
+    var lines = [open];
+    var shown = kids.slice(0, CTX_MAX_CHILDREN);
+    for (var i = 0; i < shown.length; i++) {
+      var rendered = ctxChildTag(shown[i], depth);
+      var childLines = rendered.split('\\n');
+      for (var j = 0; j < childLines.length; j++) lines.push('  ' + childLines[j]);
+    }
+    if (kids.length > shown.length) lines.push('  <!-- +' + (kids.length - shown.length) + ' more: ' + ctxTagCounts(kids.slice(shown.length)) + ' -->');
+    lines.push('</' + tag + '>');
+    return lines.join('\\n');
+  }
+
+  // Adaptive depth: two levels, then one, then a per-tag count — the first
+  // that fits the outline cap. A whole-page container never costs more than a chip.
+  function ctxOutline(el, attrs) {
+    var kids = ctxElementChildren(el);
+    var depths = [2, 1, 0];
+    for (var i = 0; i < depths.length; i++) {
+      var out = ctxOutlineAtDepth(el, attrs, kids, depths[i]);
+      if (out.length <= CTX_MAX_OUTLINE) return out;
+    }
+    return ctxTruncate(ctxOutlineAtDepth(el, attrs, kids, 0), CTX_MAX_OUTLINE);
+  }
+
+  function ctxLandmark(el) {
+    var parent = el.parentElement;
+    if (!parent || !parent.closest) return null;
+    var region = null;
+    try { region = parent.closest(CONTEXT_LANDMARK_SELECTOR); } catch (ex) { return null; }
+    if (!region || region === document.body) return null;
+    var seg = ctxSegment(region);
+    var name = region.getAttribute('aria-label');
+    if (name && name.trim()) seg += ' "' + ctxCollapse(name, 60) + '"';
+    return ctxTruncate(seg, 80);
+  }
+
+  // The nearest heading ABOVE the element in document order (or one that
+  // contains it): the section it sits in, which often names the source file.
+  function ctxHeading(el) {
+    var headings = document.querySelectorAll('h1,h2,h3,h4,h5,h6');
+    var best = null;
+    for (var i = 0; i < headings.length && i < 500; i++) {
+      var h = headings[i];
+      var pos = el.compareDocumentPosition(h);
+      if (pos & 2 || pos & 8) best = h; // PRECEDING or CONTAINS
+      else if (pos & 4) break;          // FOLLOWING: every later heading follows too
+    }
+    if (!best) return null;
+    var text = ctxCollapse(best.textContent, 120);
+    return text ? best.tagName.toLowerCase() + ' "' + text + '"' : null;
+  }
+
+  // The cheapest safe framework hint: an author-placed component marker on
+  // the element or a near ancestor. Deliberately no React fiber reads.
+  function ctxComponent(el) {
+    var current = el;
+    for (var depth = 0; current && current.nodeType === 1 && depth < 6; depth++) {
+      var attrs = ['data-component', 'data-testid', 'data-qa'];
+      for (var i = 0; i < attrs.length; i++) {
+        var value = current.getAttribute && current.getAttribute(attrs[i]);
+        if (value && value.trim()) return attrs[i] + '=' + ctxCollapse(value, 60);
+      }
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  function ctxRect(el) {
+    var r = el.getBoundingClientRect();
+    return {
+      x: Math.round(r.left), y: Math.round(r.top),
+      w: Math.round(r.width), h: Math.round(r.height),
+      vw: Math.round(window.innerWidth || 0), vh: Math.round(window.innerHeight || 0)
+    };
+  }
+
+  // Shed order when over budget: the fields an agent can live without first.
+  // Mirrors ELEMENT_CONTEXT_SHED_ORDER in @plannotator/core/html-anchor.
+  var CTX_SHED_ORDER = ['outline', 'text', 'attrs', 'classes', 'path', 'heading', 'landmark', 'component', 'sourceName'];
+
+  function buildElementContext(el, maxBytes) {
+    if (!el || el.nodeType !== 1) return null;
+    try {
+      var attrs = ctxAttrs(el);
+      var context = { tag: el.tagName.toLowerCase() };
+      if (el.id) context.id = ctxCollapse(el.id, 100);
+      var classes = ctxClasses(el);
+      if (classes.length) context.classes = classes;
+      context.path = ctxPath(el);
+      var role = ctxRole(el);
+      if (role) context.role = role;
+      var name = ctxName(el);
+      if (name) context.name = name;
+      if (attrs.length) context.attrs = attrs;
+      var text = ctxText(el);
+      if (text) context.text = text;
+      context.outline = ctxOutline(el, attrs);
+      context.children = ctxElementChildren(el).length;
+      context.rect = ctxRect(el);
+      var landmark = ctxLandmark(el);
+      if (landmark) context.landmark = landmark;
+      var heading = ctxHeading(el);
+      if (heading) context.heading = heading;
+      var component = ctxComponent(el);
+      if (component) context.component = component;
+      // The media file this element shows, resolved exactly as the composer
+      // quote resolves it (src, a lazy data-src, srcset, <picture>/<source>,
+      // poster; see descRawSource), so the exported heading can name the file
+      // even when the element has no usable src attribute.
+      var sourceName = descSourceName(el);
+      if (sourceName) context.sourceName = sourceName;
+      if (LIVE) {
+        context.page = { url: currentPageUrl() };
+        var title = ctxCollapse(document.title, 200);
+        if (title) context.page.title = title;
+      }
+      // Byte budget: shed whole fields in order; a shed attrs/classes array
+      // first loses entries from the end before the field goes entirely.
+      for (var s = 0; s < CTX_SHED_ORDER.length && ctxBytes(context) > maxBytes; s++) {
+        var field = CTX_SHED_ORDER[s];
+        if (context[field] === undefined) continue;
+        if ((field === 'attrs' || field === 'classes') && context[field].length > 1) {
+          while (context[field].length > 1 && ctxBytes(context) > maxBytes) context[field].pop();
+          if (ctxBytes(context) <= maxBytes) break;
+        }
+        if (field === 'text' && context.text.length > 80) {
+          context.text = ctxTruncate(context.text, 80);
+          if (ctxBytes(context) <= maxBytes) break;
+        }
+        delete context[field];
+      }
+      return context;
+    } catch (ex) {
+      return null;
+    }
+  }
+
+  // A draft's composer hides with its target and keeps the draft: a slide the
+  // page hid (display:none, visibility:hidden, no box) is not a scroll-out.
+  // Offscreen targets stay visible to support roaming multi-select. A target
+  // the page REPLACED with a new element (a framework re-render, a live-app
+  // route change) is found again through its anchor, the way restore re-finds
+  // committed targets; one that cannot be found keeps the composer visible,
+  // so a draft is never left where nobody can reach it.
+  var pendingPinVisible = true;
+  var pendingPinSearchGen = 0;
+  function pendingPinHidden(el) {
+    if (!el || !el.isConnected) return false;
+    if (targetStyleHidden(el)) return true;
+    var rect = el.getBoundingClientRect();
+    return layoutActive() && !rect.width && !rect.height;
+  }
+
+  function refindPendingTarget(anchor, taken) {
+    var found = resolveAnchorElement(anchor);
+    if (!found || isViewerOverlayNode(found)) return null;
+    for (var i = 0; i < taken.length; i++) if (taken[i] === found) return null;
+    return found;
+  }
+
+  // Re-find detached draft targets, once per DOM generation each. Returns
+  // whether the primary moved to a new element.
+  function refreshPendingTargets() {
+    var taken = [pendingPinEl];
+    for (var t = 0; t < pendingMultiTargets.length; t++) taken.push(pendingMultiTargets[t].el);
+    var moved = false;
+    if (pendingPinEl && !pendingPinEl.isConnected && pendingPinAnchor && pendingPinSearchGen !== domGeneration) {
+      pendingPinSearchGen = domGeneration;
+      var found = refindPendingTarget(pendingPinAnchor, taken);
+      if (found) {
+        pendingPinEl = found;
+        // The text range belonged to the replaced element: commit as an
+        // element pin on the new one (as a promoted primary does).
+        if (pendingRange && !rangeAlive(pendingRange)) pendingRange = null;
+        if (pendingSelection && pendingSelection.startContainerPath) {
+          pendingSelection = { element: true, text: pendingSelection.text };
+        }
+        moved = true;
+      }
+    }
+    for (var i = 0; i < pendingMultiTargets.length; i++) {
+      var entry = pendingMultiTargets[i];
+      if (!entry.el || entry.el.isConnected || !entry.anchor || entry.searchGen === domGeneration) continue;
+      entry.searchGen = domGeneration;
+      var next = refindPendingTarget(entry.anchor, taken);
+      if (next) { entry.el = next; taken.push(next); }
+    }
+    return moved;
+  }
+
+  // Re-anchor the parent's composer on the pin (it cannot see the page).
+  function postPendingPinRect() {
+    if (!pendingSelection || !pendingPinEl || !pendingPinEl.isConnected) return;
+    var tracked = pendingRange && rangeAlive(pendingRange) ? pendingRange : pendingPinEl;
+    var r = tracked.getBoundingClientRect();
+    postToParent({
+      type: PREFIX + 'selection-rect',
+      rect: { top: r.top, left: r.left, width: r.width, height: r.height }
+    });
+  }
+
+  function reconcilePendingPinVisibility() {
+    if (!pendingPinEl) return;
+    var moved = refreshPendingTargets();
+    var visible = !pendingPinHidden(pendingPinEl);
+    for (var i = 0; !visible && i < pendingMultiTargets.length; i++) {
+      visible = !pendingPinHidden(pendingMultiTargets[i].el);
+    }
+    // A detached primary has no geometry: never leave its outline behind.
+    if (!pendingPinEl.isConnected && pinpointBoxEl) pinpointBoxEl.style.display = 'none';
+    var shown = visible && !pendingPinVisible;
+    if (visible !== pendingPinVisible) {
+      pendingPinVisible = visible;
+      postToParent({ type: PREFIX + 'pin-visibility', visible: visible });
+      if (!visible && pinpointBoxEl) pinpointBoxEl.style.display = 'none';
+    }
+    if (visible && (moved || shown)) postPendingPinRect();
+  }
+
   function clearPendingPin() {
+    pendingPinVisible = true;
+    pendingPinSearchGen = 0;
     pendingPinEl = null;
+    pendingPinContext = null;
     pendingPinAnchor = null;
     pendingPinKey = null;
     pendingPinLabel = null;
@@ -2783,6 +4468,7 @@ export const BRIDGE_SCRIPT = `(function() {
   }
 
   function positionBoxToEl(box, el) {
+    if (pendingPinHidden(el)) { box.style.display = 'none'; return; }
     var r = el.getBoundingClientRect();
     box.style.display = 'block';
     box.style.left = r.left + 'px';
@@ -2813,11 +4499,95 @@ export const BRIDGE_SCRIPT = `(function() {
     }
   }
 
-  // Element text for an additional target: same capping and text-less
-  // description used by the primary element path in annotateElement.
+  // --- Text-less element descriptions ---
+  // A pinpoint on an element with no text quotes a description instead
+  // ("[element: …]"). The hover label alone ("Image") cannot tell one image
+  // from the next, so the description adds what identifies THIS element: its
+  // accessible name (aria-label, alt, title, ...) and, for media, the source
+  // file name. The source goes through the same scrub the element context
+  // uses (no query, no fragment, data: reduced to its media type). Square
+  // brackets become parentheses and double quotes single ones, so the whole
+  // description stays one "[element: …]" token the export recognizes.
+  var DESC_MAX_NAME = 80;
+  var DESC_MAX_FILE = 60;
+  var DESC_SRC_ATTR = { IMG: 'src', VIDEO: 'src', AUDIO: 'src', IFRAME: 'src', EMBED: 'src', SOURCE: 'src', TRACK: 'src', INPUT: 'src', OBJECT: 'data' };
+
+  function descClean(value, max) {
+    return ctxCollapse(String(value).replace(/\\[/g, '(').replace(/\\]/g, ')').replace(/"/g, "'"), max);
+  }
+
+  // Candidates are comma-separated ("a.png, b.png 2x"); the URL is the
+  // first candidate's first word. A data: URL carries its own comma, so it is
+  // taken up to whitespace instead.
+  function descFirstSrcsetUrl(value) {
+    var srcset = String(value || '').trim();
+    if (!srcset) return '';
+    return (/^data:/i.test(srcset) ? srcset : srcset.split(',')[0]).trim().split(/\\s+/)[0] || '';
+  }
+
+  function descRawSource(el) {
+    var tag = el.tagName;
+    if (tag === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() !== 'image') return '';
+    var attr = DESC_SRC_ATTR[tag];
+    var src = '';
+    if (attr) src = (el.getAttribute(attr) || '').trim();
+    else if (el.ownerSVGElement && tag.toLowerCase() === 'image') src = (el.getAttribute('href') || el.getAttribute('xlink:href') || '').trim();
+    else return '';
+    // Lazy loaders put a data: placeholder in src and the real file in data-src.
+    var lazy = (el.getAttribute('data-src') || '').trim();
+    if (lazy && (!src || /^data:/i.test(src))) src = lazy;
+    if (!src && tag === 'IMG') {
+      src = descFirstSrcsetUrl(el.getAttribute('srcset'));
+      // <picture><source srcset="…"><img></picture>: the img itself may carry
+      // no source at all; the first <source> candidate names the file.
+      var picture = el.parentElement;
+      if (!src && picture && picture.tagName === 'PICTURE' && picture.querySelector) {
+        var pictureSource = picture.querySelector('source[srcset]');
+        if (pictureSource) src = descFirstSrcsetUrl(pictureSource.getAttribute('srcset'));
+      }
+    }
+    if (!src && (tag === 'VIDEO' || tag === 'AUDIO')) {
+      var child = el.querySelector && el.querySelector('source[src]');
+      if (child) src = (child.getAttribute('src') || '').trim();
+      if (!src && tag === 'VIDEO') src = (el.getAttribute('poster') || '').trim();
+    }
+    return src;
+  }
+
+  // The file name a source points at: "team.jpg" for
+  // https://cdn.test/img/team.jpg?sig=…, "data:image/png" for an inline image.
+  function descSourceName(el) {
+    var src = descRawSource(el);
+    if (!src) return '';
+    var scrubbed = ctxScrubUrl(src);
+    if (!scrubbed) return '';
+    if (/^data:/i.test(scrubbed)) {
+      var media = scrubbed.slice(5).split(/[;,]/)[0];
+      return descClean('data:' + (media || 'unknown'), DESC_MAX_FILE);
+    }
+    if (/^blob:/i.test(scrubbed)) return 'blob';
+    var path = scrubbed.replace(/\\?…$/, '').replace(/\\/+$/, '');
+    var name = path.slice(path.lastIndexOf('/') + 1);
+    try { name = decodeURIComponent(name); } catch (ex) {}
+    if (!name || /^[a-z][a-z0-9+.-]*:$/i.test(name)) name = path;
+    return descClean(name, DESC_MAX_FILE);
+  }
+
+  function describeTextlessElement(el, label) {
+    var out = descClean(label, DESC_MAX_NAME) || 'element';
+    var name = ctxName(el);
+    name = name ? descClean(name, DESC_MAX_NAME) : '';
+    if (name && name !== out) out += ' "' + name + '"';
+    var file = descSourceName(el);
+    if (file && file !== name) out += ' (' + file + ')';
+    return out;
+  }
+
+  // Element text for a pinpoint target (primary or additional): the
+  // element's own text, or for a text-less element its description.
   function elementTargetText(el, label) {
     var text = capSelectionText((el.textContent || '').trim());
-    if (!text) text = capSelectionText('[element: ' + label + ']');
+    if (!text) text = capSelectionText('[element: ' + describeTextlessElement(el, label) + ']');
     return text;
   }
 
@@ -2830,6 +4600,7 @@ export const BRIDGE_SCRIPT = `(function() {
    */
   function removeMultiTargetByKey(key, echo) {
     if (!key) return;
+    schedulePinpointReconcile();
     if (key === pendingPinKey) {
       if (!pendingMultiTargets.length) {
         // Last target gone — the draft is cancelled.
@@ -2846,10 +4617,12 @@ export const BRIDGE_SCRIPT = `(function() {
       var next = pendingMultiTargets.shift();
       destroyMultiTargetBox(next.box);
       pendingPinEl = next.el;
+      pendingPinSearchGen = 0;
       pendingPinAnchor = next.anchor;
       pendingPinKey = next.key;
       pendingPinLabel = next.label;
       pendingPinPoint = next.point || null;
+      pendingPinContext = next.context || null;
       // A promoted primary commits as an element pin: the original text
       // selection belonged to the removed element and no longer applies.
       pendingSelection = { element: true };
@@ -2908,15 +4681,18 @@ export const BRIDGE_SCRIPT = `(function() {
     if (anchor && point) anchor.point = point;
     var label = pinpointHoverLabel(el);
     var text = elementTargetText(el, label);
+    var context = buildElementContext(el, CTX_MAX_BYTES_EXTRA);
     var key = makeTargetKey();
     var box = createMultiTargetBox(el);
-    pendingMultiTargets.push({ key: key, el: el, anchor: anchor, label: label, text: text, point: point, box: box });
-    postToParent({
+    pendingMultiTargets.push({ key: key, el: el, anchor: anchor, label: label, text: text, point: point, context: context, box: box });
+    schedulePinpointReconcile();
+    postWithDisplayedContext({
       type: PREFIX + 'multi-target-added',
       key: key,
       label: label,
       text: text,
-      anchor: anchor || undefined
+      anchor: anchor || undefined,
+      context: context || undefined
     });
   }
 
@@ -2990,6 +4766,41 @@ export const BRIDGE_SCRIPT = `(function() {
     });
   }
 
+  // Parent and Child for a pinned draft. The trail holds the elements stepped
+  // out of, so Child goes back the way Parent came; past it, Child takes the
+  // first element child. A new pin by click starts a new trail.
+  var pinStepTrail = [];
+  var steppingPin = false;
+  function stepPin(direction) {
+    if (!pendingPinEl || !pendingPinEl.isConnected) return;
+    var from = pendingPinEl;
+    var next = null;
+    if (direction === 'parent') {
+      var up = from.parentElement;
+      if (up && up !== document.body && up !== document.documentElement) next = up;
+    } else {
+      var back = pinStepTrail[pinStepTrail.length - 1];
+      if (back && back.isConnected && from.contains(back)) next = back;
+      else {
+        for (var child = from.firstElementChild; child; child = child.nextElementSibling) {
+          if (isViewerOverlayNode(child)) continue;
+          if (/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(child.tagName)) continue;
+          next = child;
+          break;
+        }
+      }
+    }
+    if (!next) return;
+    var trail = pinStepTrail.slice();
+    if (direction === 'parent') trail.push(from);
+    else if (trail[trail.length - 1] === next) trail.pop();
+    else trail = [];
+    steppingPin = true;
+    try { annotateElement(next, undefined, pendingPinViaPinpoint, null); }
+    finally { steppingPin = false; }
+    pinStepTrail = trail;
+  }
+
   // Pin an element: select its text if possible (so a <mark> can wrap it), else
   // post its text + box directly so the toolbar still anchors (e.g. an SVG node,
   // whose <text> doesn't select like HTML text). Either way the element stays
@@ -2997,6 +4808,7 @@ export const BRIDGE_SCRIPT = `(function() {
   // rides along so the annotation can restore to this exact element later.
   function annotateElement(el, modeOverride, viaPinpoint, clickPoint) {
     if (!el) return false;
+    if (!steppingPin) pinStepTrail = [];
     pinpointHover = null;
     hidePinpointLabel();
     clearMultiTargets(); // a new primary starts a fresh draft
@@ -3008,6 +4820,8 @@ export const BRIDGE_SCRIPT = `(function() {
     multiSelectArmed = false;
     multiSelectMax = MAX_MULTI_TARGETS;
     pendingPinEl = el;
+    pendingPinVisible = true;
+    pendingPinSearchGen = 0;
     pendingPinAnchor = buildElementAnchor(el);
     pendingPinKey = makeTargetKey();
     pendingPinLabel = pinpointHoverLabel(el);
@@ -3017,11 +4831,15 @@ export const BRIDGE_SCRIPT = `(function() {
     pendingPinPoint = normalizePointInElement(el, clickPoint);
     if (pendingPinAnchor && pendingPinPoint) pendingPinAnchor.point = pendingPinPoint;
     pendingPinViaPinpoint = !!viaPinpoint;
+    // Agent-facing description, captured now while the element is in hand
+    // (an SPA re-render or navigation may have replaced it by submit time).
+    pendingPinContext = buildElementContext(el, CTX_MAX_BYTES);
     var extras = {
       anchor: pendingPinAnchor,
       pinpoint: !!viaPinpoint,
       targetKey: pendingPinKey,
-      targetLabel: pendingPinLabel
+      targetLabel: pendingPinLabel,
+      context: pendingPinContext
     };
     // Pinned outline: stronger accent box that tracks the element until the
     // composer resolves (create-mark or cancel-selection).
@@ -3049,23 +4867,525 @@ export const BRIDGE_SCRIPT = `(function() {
       if (!posted) clearPendingPin();
       return posted;
     }
-    var elText = capSelectionText((el.textContent || '').trim());
-    // Text-less elements (icon buttons, decorative chips, empty containers)
-    // are still annotatable: describe the element instead of quoting it.
-    if (!elText) elText = capSelectionText('[element: ' + pinpointHoverLabel(el) + ']');
+    // Text-less elements (images, icon buttons, decorative chips, empty
+    // containers) are still annotatable: describe the element instead of
+    // quoting it, naming WHICH one it is where the page says so.
+    var elText = elementTargetText(el, pinpointHoverLabel(el));
     var r = el.getBoundingClientRect();
     pendingSelection = { element: true };
     pendingRange = null;
     skipNextClear = true; // don't let this click's mouseup clear the toolbar we just opened
-    postToParent({ type: PREFIX + 'selection', text: elText,
+    postWithDisplayedContext({ type: PREFIX + 'selection', text: elText,
       modeOverride: modeOverride || undefined,
       anchor: pendingPinAnchor || undefined,
       pinpoint: !!viaPinpoint || undefined,
       targetKey: pendingPinKey || undefined,
       targetLabel: pendingPinLabel || undefined,
+      context: pendingPinContext || undefined,
+      restoreId: restoreDraftId || undefined,
       rect: { top: r.top, left: r.left, width: r.width, height: r.height } });
     return true;
   }
+
+  // A host putting back a comment it kept when its file closed (HtmlViewer
+  // reopenComment): pin the element again by its anchor, else select the
+  // quoted words again (their first match), so the parent sees an ordinary
+  // selection carrying this id. Nothing found: restore-draft-missing.
+  function restoreDraft(data) {
+    var id = typeof data.id === 'string' && data.id.length > 0 && data.id.length <= 64 ? data.id : '';
+    if (!id) return;
+    var done = false;
+    restoreDraftId = id;
+    try {
+      var anchor = data.anchor && typeof data.anchor === 'object' ? data.anchor : null;
+      var el = anchor ? resolveAnchorElement(anchor) : null;
+      if (el) {
+        var point = anchor.point;
+        var clickPoint = null;
+        if (point && typeof point.x === 'number' && typeof point.y === 'number' && isFinite(point.x) && isFinite(point.y)) {
+          var box = el.getBoundingClientRect();
+          clickPoint = { x: box.left + point.x * box.width, y: box.top + point.y * box.height };
+        }
+        done = annotateElement(el, undefined, true, clickPoint) === true;
+      }
+      if (!done && typeof data.text === 'string' && data.text) {
+        var range = findTextRange(data.text, null);
+        if (range) {
+          var sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          done = handleSelection(undefined, null) === true;
+        }
+      }
+    } catch (ex) {
+      done = false;
+    }
+    restoreDraftId = null;
+    if (!done) postToParent({ type: PREFIX + 'restore-draft-missing', id: id });
+  }
+
+  // The pinned element in the frame's top part, a host's panel over the last
+  // covered pixels: its middle in the middle of what shows, or its top when it
+  // is taller. Already in sight, nothing moves.
+  function revealAbove(el, covered) {
+    var shown = window.innerHeight - covered;
+    var box = el.getBoundingClientRect();
+    if (box.top >= 0 && box.bottom <= shown) return;
+    var by = box.height > shown ? box.top : box.top + box.height / 2 - shown / 2;
+    var root = document.scrollingElement;
+    for (var node = el.parentElement; node && by; node = node.parentElement) {
+      if (node !== root && !/auto|scroll/.test(getComputedStyle(node).overflowY)) continue;
+      var before = node.scrollTop;
+      node.scrollTop = before + by;
+      by -= node.scrollTop - before;
+    }
+  }
+
+  // --- Touch: a selection made with a finger ---
+  // A long press and its handles send no mouseup, so the capture-phase mouseup
+  // listener above never sees them. Where the host asks for it (HtmlViewer
+  // touchSelection) and the main pointer is a finger, the selection is read
+  // from selectionchange once it rests, as the Markdown viewer does. A collapsed
+  // selection is not taken: moving focus out of the frame can collapse it, and
+  // a tap on the page already closes the draft through mouseup. What the bridge
+  // reported already (a pin's own selection, a draft that did not change) is
+  // not reported again. The query and the wait are utils/touchSelection.ts's
+  // (this file is vendored whole and imports nothing; a test keeps them equal).
+  var touchSelectionOn = false;
+  var touchSelectionTimer = 0;
+  function isReportedRange(range) {
+    if (!pendingRange) return false;
+    try {
+      return pendingRange.compareBoundaryPoints(Range.START_TO_START, range) === 0
+        && pendingRange.compareBoundaryPoints(Range.END_TO_END, range) === 0;
+    } catch (ex) {
+      return false;
+    }
+  }
+  function takeTouchSelection() {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    if (isReportedRange(sel.getRangeAt(0))) return;
+    if (!(sel.toString() || '').trim()) return;
+    // New words chosen over a pin: the selection is the draft now.
+    clearMultiTargets();
+    clearPendingPin();
+    handleSelection();
+  }
+  function onTouchSelectionChange() {
+    clearTimeout(touchSelectionTimer);
+    touchSelectionTimer = setTimeout(takeTouchSelection, 400);
+  }
+  function setTouchSelection(active) {
+    var on = active && window.matchMedia('(pointer: coarse)').matches;
+    if (on === touchSelectionOn) return;
+    touchSelectionOn = on;
+    clearTimeout(touchSelectionTimer);
+    if (on) document.addEventListener('selectionchange', onTouchSelectionChange);
+    else document.removeEventListener('selectionchange', onTouchSelectionChange);
+  }
+
+  // --- Touch: a tap on a link follows it, press-and-hold pins it ---
+  // The owner's amendment to html-link-click (2026-10-20): on a phone there is
+  // no Cmd/Ctrl, so while armed a TAP on a link follows it (the click handlers
+  // below take it as a plain click) and a PRESS-AND-HOLD of HOLD_PIN_MS opens
+  // a comment on it, pinned exactly as a Cmd-click pins it. Every surface
+  // alike: srcdoc pages (annotate, plan review's HTML, the Inbox) and live apps.
+  // A finger that moves past HOLD_SLOP_PX (a scroll), a second finger, or a
+  // scroll cancels the hold. The release of a hold that pinned never follows
+  // the link and never reaches the page: its pointerup and touchend are
+  // stopped at the window (registered before a live app's own listeners),
+  // touchend is cancelled so no click is synthesized, and a click that still
+  // arrives is swallowed once. That swallow ends at the next touch, mouse
+  // press or key, so it never eats an unrelated click.
+  // While a hold is in progress, link text is not selectable (the CSS above),
+  // so the platform's long-press starts no native selection under the finger;
+  // Android's contextmenu, its long-press signal, fires the hold at once.
+  var HOLD_PIN_MS = 500;
+  var HOLD_SLOP_PX = 10;
+  var HOLD_SWALLOW_MAX_MS = 10000; // a release never seen (an app stopped touchend)
+  var linkHold = null; // { timer, x, y, id, target }
+  // After a hold pinned: { pointerId, released, until } until its release's
+  // click (if any) is swallowed or the next gesture starts.
+  var heldGesture = null;
+  var lastTouchPointerId = null;
+  function holdArmed() {
+    return annotateModeActive && currentInputMethod === 'pinpoint' && !(vimEnabled && vimPhase !== 'inactive');
+  }
+  function setLinkHoldStyle(on) {
+    if (!document.body) return;
+    if (on) document.body.setAttribute('data-plannotator-link-hold', '');
+    else document.body.removeAttribute('data-plannotator-link-hold');
+  }
+  function cancelLinkHold() {
+    if (!linkHold) return;
+    clearTimeout(linkHold.timer);
+    linkHold = null;
+    setLinkHoldStyle(false);
+  }
+  function fireLinkHold() {
+    var hold = linkHold;
+    if (!hold) return false;
+    clearTimeout(hold.timer);
+    linkHold = null;
+    if (!holdArmed() || !hold.target.isConnected) {
+      setLinkHoldStyle(false);
+      return false;
+    }
+    var el = resolvePinpointTargetAt(hold.x, hold.y, hold.target);
+    if (!el) {
+      setLinkHoldStyle(false);
+      return false;
+    }
+    heldGesture = { pointerId: lastTouchPointerId, released: false, pointerUpSeen: false, pointerEnded: false, touchEnded: false, target: hold.target, touchId: hold.id, x: hold.x, y: hold.y, until: Date.now() + HOLD_SWALLOW_MAX_MS };
+    // The same pin a Cmd-click makes: the link's own words as a text range.
+    // Selection is back on for that, then off again until the finger lifts.
+    setLinkHoldStyle(false);
+    try { window.getSelection().removeAllRanges(); } catch (ex) {}
+    annotateElement(el, undefined, true, { x: hold.x, y: hold.y });
+    setLinkHoldStyle(true);
+    return true;
+  }
+  function endHeldGesture() {
+    heldGesture = null;
+  }
+  function touchById(list, id) {
+    for (var i = 0; list && i < list.length; i++) if (list[i].identifier === id) return list[i];
+    return null;
+  }
+  // The release of a hold is stopped, so the page never sees it end: a press
+  // library (React Aria's usePress, Motion's whileTap, dnd-kit) would keep the
+  // press open. In its place the page gets a pointercancel and a touchcancel
+  // on the element the finger went down on, which end a press without
+  // activating it. The bridge's own listeners ignore those two.
+  var bridgeSynthetic = typeof WeakSet === 'function' ? new WeakSet() : null;
+  function isBridgeSynthetic(e) {
+    return !!(bridgeSynthetic && bridgeSynthetic.has(e));
+  }
+  function dispatchSynthetic(target, event) {
+    if (bridgeSynthetic) bridgeSynthetic.add(event);
+    try { target.dispatchEvent(event); } catch (ex) {}
+  }
+  function sendPointerCancel(g, pointerId) {
+    if (g.pointerEnded || pointerId === null || pointerId === undefined) return;
+    g.pointerEnded = true;
+    var target = g.target && g.target.isConnected ? g.target : document.body;
+    if (!target) return;
+    var init = { bubbles: true, cancelable: false, composed: true, pointerId: pointerId, pointerType: 'touch', isPrimary: true, clientX: g.x, clientY: g.y };
+    var event = null;
+    try { if (typeof PointerEvent === 'function') event = new PointerEvent('pointercancel', init); } catch (ex) {}
+    if (!event) {
+      event = new Event('pointercancel', { bubbles: true, cancelable: false, composed: true });
+      try {
+        Object.defineProperty(event, 'pointerId', { value: pointerId });
+        Object.defineProperty(event, 'pointerType', { value: 'touch' });
+        Object.defineProperty(event, 'isPrimary', { value: true });
+      } catch (ex) {}
+    }
+    dispatchSynthetic(target, event);
+  }
+  function sendTouchCancel(g) {
+    if (g.touchEnded) return;
+    g.touchEnded = true;
+    var target = g.target && g.target.isConnected ? g.target : document.body;
+    if (!target) return;
+    var event = null;
+    try {
+      if (typeof TouchEvent === 'function' && typeof Touch === 'function') {
+        var t = new Touch({ identifier: g.touchId, target: target, clientX: g.x, clientY: g.y });
+        event = new TouchEvent('touchcancel', { bubbles: true, cancelable: false, composed: true, touches: [], targetTouches: [], changedTouches: [t] });
+      }
+    } catch (ex) { event = null; }
+    if (!event) {
+      event = new Event('touchcancel', { bubbles: true, cancelable: false, composed: true });
+      var point = { identifier: g.touchId, target: target, clientX: g.x, clientY: g.y };
+      try {
+        Object.defineProperty(event, 'touches', { value: [] });
+        Object.defineProperty(event, 'targetTouches', { value: [] });
+        Object.defineProperty(event, 'changedTouches', { value: [point] });
+      } catch (ex) {}
+    }
+    dispatchSynthetic(target, event);
+  }
+  // Pointer events come before touch events; the touch's pointerId names the
+  // release's pointerup.
+  window.addEventListener('pointerdown', function(e) {
+    if (isBridgeSynthetic(e)) return;
+    if (e.pointerType === 'touch') {
+      lastTouchPointerId = e.pointerId;
+      if (heldGesture && heldGesture.released) endHeldGesture();
+      return;
+    }
+    // A mouse or pen press: whatever click comes next is its own.
+    endHeldGesture();
+  }, true);
+  window.addEventListener('keydown', function() { if (heldGesture && heldGesture.released) endHeldGesture(); }, true);
+  function heldPointer(e) {
+    if (!heldGesture || e.pointerType !== 'touch') return false;
+    return heldGesture.pointerId === null || e.pointerId === heldGesture.pointerId;
+  }
+  window.addEventListener('pointerup', function(e) {
+    if (isBridgeSynthetic(e) || !heldPointer(e) || heldGesture.pointerUpSeen) return;
+    heldGesture.pointerUpSeen = true;
+    e.stopImmediatePropagation();
+    sendPointerCancel(heldGesture, e.pointerId);
+  }, true);
+  // The browser ended the held pointer itself (it took the touch): nothing to stand in for.
+  window.addEventListener('pointercancel', function(e) {
+    if (isBridgeSynthetic(e) || !heldPointer(e)) return;
+    heldGesture.pointerUpSeen = true;
+    heldGesture.pointerEnded = true;
+  }, true);
+  window.addEventListener('touchend', function(e) {
+    if (isBridgeSynthetic(e)) return;
+    if (heldGesture && !heldGesture.released) {
+      // The release of the hold that pinned: no click, no navigation, and
+      // the page's own touchend never runs on it; it gets cancels instead.
+      if (e.cancelable) e.preventDefault();
+      e.stopImmediatePropagation();
+      var g = heldGesture;
+      g.released = true;
+      g.until = Date.now() + 800;
+      setLinkHoldStyle(false);
+      // Engines that send touchend before pointerup: the pointer ends here
+      // (its own pointerup, when it comes, is still stopped).
+      sendPointerCancel(g, g.pointerId);
+      sendTouchCancel(g);
+      return;
+    }
+    cancelLinkHold(); // a tap: the click that follows it follows the link
+  }, { capture: true, passive: false });
+  window.addEventListener('touchcancel', function(e) {
+    if (isBridgeSynthetic(e)) return;
+    cancelLinkHold();
+    setLinkHoldStyle(false);
+    if (heldGesture) {
+      heldGesture.released = true;
+      heldGesture.touchEnded = true;
+      heldGesture.until = Date.now() + 800;
+    }
+  }, true);
+  document.addEventListener('touchstart', function(e) {
+    if (document.body && !document.body.hasAttribute('data-plannotator-touch')) {
+      document.body.setAttribute('data-plannotator-touch', '');
+    }
+    cancelLinkHold();
+    // A new touch: whatever click comes next is its own, even if the last
+    // hold's release was never seen.
+    endHeldGesture();
+    setLinkHoldStyle(false);
+    if (!holdArmed() || !e.touches || e.touches.length !== 1) return;
+    if (isViewerOverlayNode(e.target) || !followableLinkAt(e.target)) return;
+    var t = e.touches[0];
+    linkHold = { x: t.clientX, y: t.clientY, id: t.identifier, target: e.target, timer: 0 };
+    linkHold.timer = setTimeout(fireLinkHold, HOLD_PIN_MS);
+    setLinkHoldStyle(true);
+  }, { capture: true, passive: true });
+  document.addEventListener('touchmove', function(e) {
+    if (!linkHold) return;
+    var t = touchById(e.touches, linkHold.id);
+    if (!t || e.touches.length !== 1 || Math.abs(t.clientX - linkHold.x) > HOLD_SLOP_PX || Math.abs(t.clientY - linkHold.y) > HOLD_SLOP_PX) {
+      cancelLinkHold();
+    }
+  }, { capture: true, passive: true });
+  window.addEventListener('scroll', cancelLinkHold, true);
+  document.addEventListener('contextmenu', function(e) {
+    if (linkHold) {
+      e.preventDefault();
+      fireLinkHold();
+      return;
+    }
+    if (heldGesture && Date.now() < heldGesture.until) e.preventDefault();
+  }, true);
+  // On the window, before every other click handler of the bridge and a live
+  // app's own, so the release of a hold reaches neither the link handler nor
+  // the pinpoint one, nor the page (a live app would navigate).
+  window.addEventListener('click', function(e) {
+    if (!heldGesture) return;
+    var swallow = Date.now() < heldGesture.until;
+    endHeldGesture();
+    if (!swallow) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+
+  // --- Local-site link navigation (srcdoc sessions only) ---
+  // A srcdoc document has no URL of its own: its base URL is the PARENT page's,
+  // which is the Plannotator server. So a plain link to 02-detail.html resolves
+  // to http://localhost:<port>/02-detail.html, the server's catch-all answers
+  // with the app itself, and the whole editor renders inside the annotated
+  // frame. An in-page #section link is a cross-document navigation for the
+  // same reason.
+  //
+  // The frame therefore never navigates itself. In-page fragments scroll here;
+  // everything else is handed to the parent, which owns resolution against the
+  // current document's directory and is the trust boundary for the href.
+  // Registered BEFORE the pinpoint handler and never stopping propagation.
+  //
+  // One rule while armed (the owner's ruling, html-link-click, 2026-10-20):
+  // a plain click on a link FOLLOWS it, exactly as in Interact; a click with
+  // the platform modifier (Cmd on macOS, Ctrl elsewhere: either is taken)
+  // PINS it for a comment through the pinpoint handler below, as does a
+  // shift-click that adds it to an open multi-select draft. A drag that ended
+  // on the link owns its click: it neither follows nor pins.
+  //
+  // Live app sessions are excluded outright: they navigate a real origin
+  // through the proxy, which is the whole point of that surface.
+  function scrollToLocalFragment(rawId) {
+    var id = typeof rawId === 'string' ? rawId : '';
+    try { id = decodeURIComponent(id); } catch (ex) {}
+    if (!id) {
+      try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (ex) { window.scrollTo(0, 0); }
+      return true;
+    }
+    var target = null;
+    try { target = document.getElementById(id); } catch (ex) {}
+    if (!target) {
+      var named = document.getElementsByName(id);
+      if (named && named.length) target = named[0];
+    }
+    if (!target) return false;
+    try { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+    catch (ex) { target.scrollIntoView(); }
+    return true;
+  }
+
+  // The host's opt-in (pageNavigation): an in-page link also sets the page's
+  // own hash, replacing the entry (a new one would land in the host window's
+  // history), and fires hashchange, so a page that routes on its hash follows
+  // it. Only where the browser lets the page change it (the shim's
+  // replaceState: a served page's own address; a srcdoc keeps its own rules):
+  // when it did not change, nothing fires.
+  function setOwnFragment(hash) {
+    try {
+      var before = location.href;
+      if (location.hash === hash || (hash === '#' && !location.hash)) return;
+      history.replaceState(history.state, '', before.split('#')[0] + (hash === '#' ? '' : hash));
+      var after = location.href;
+      if (after === before) return;
+      var changed;
+      try { changed = new HashChangeEvent('hashchange', { oldURL: before, newURL: after }); }
+      catch (ex) { changed = new Event('hashchange'); }
+      window.dispatchEvent(changed);
+    } catch (ex) {}
+  }
+
+  // While armed, whether a click on a link pins it instead of following it:
+  // the platform modifier (Cmd or Ctrl), a shift-click adding to an open
+  // multi-select draft, or the trailing click of a drag that selected text.
+  function armedClickPins(e) {
+    if (e.metaKey || e.ctrlKey || dragEndedClick) return true;
+    return !!(e.shiftKey && pendingPinEl && multiSelectArmed && pendingSelection);
+  }
+
+  // A link with a real destination: one a plain click follows while armed.
+  // No href, "", "#" and javascript: go nowhere, so a click on them pins
+  // the element as on any other (agents' mocks use <a href="#"> for buttons).
+  function isFollowableHref(raw) {
+    return !!raw && raw !== '#' && !/^javascript:/i.test(raw);
+  }
+
+  function followableLinkAt(node) {
+    return !!node && isFollowableHref(navigableLinkHref(node));
+  }
+
+  function navigableLinkHref(node) {
+    var el = node && node.nodeType === 1 ? node : node && node.parentElement;
+    if (!el || !el.closest) return '';
+    var link = el.closest('a,area');
+    if (!link) return '';
+    var raw = link.getAttribute('href');
+    // SVG anchors may only carry xlink:href.
+    if (typeof raw !== 'string') raw = link.getAttribute('xlink:href');
+    return typeof raw === 'string' ? raw.trim() : '';
+  }
+
+  if (!LIVE) {
+    document.addEventListener('click', function(e) {
+      if (e.defaultPrevented || e.button !== 0) return;
+      if (isViewerOverlayNode(e.target)) return; // markers own their clicks
+      var raw = navigableLinkHref(e.target);
+      if (!raw) return;
+      // The page's own scripting, not a navigation: leave it alone.
+      if (/^javascript:/i.test(raw)) return;
+      // Armed and pinning (a link that goes nowhere, the modifier, or a
+      // drag's trailing click): the frame never navigates, and the pinpoint
+      // handler below takes the click.
+      if (annotateModeActive && currentInputMethod === 'pinpoint' && (!isFollowableHref(raw) || armedClickPins(e))) {
+        e.preventDefault();
+        return;
+      }
+      if (raw.charAt(0) === '#') {
+        e.preventDefault();
+        scrollToLocalFragment(raw.slice(1));
+        if (pageNavigation && e.isTrusted) setOwnFragment(raw);
+        return;
+      }
+      e.preventDefault();
+      // Only a person's click follows a link: a page's own script calling
+      // a.click() never navigates the viewer or pushes the host's history.
+      if (!e.isTrusted) return;
+      // A native host decides links itself: a person's tap opens the link as a
+      // new window, which the host's web view hands to its own delegate (the
+      // frame never navigates; the host page's CSP would refuse it anyway).
+      if (hostNavigates) {
+        var target = (e.target && e.target.closest) ? e.target.closest('a,area') : null;
+        try { window.open(target && target.href ? target.href : raw, '_blank', 'noopener'); } catch (ex) {}
+        return;
+      }
+      // Through the link guard only (see "Links go out through the link
+      // guard"): the host takes a link from nowhere else.
+      sendOnLinkPort({ type: PREFIX + 'link-click', href: raw.slice(0, 2048) }, 'link');
+    }, true);
+  }
+
+  // --- Forms (the host's opt-in, pageNavigation; srcdoc and served frames only) ---
+  // The frame's sandbox has no allow-forms, so a press on a submit button
+  // neither fires \`submit\` nor submits. With the host's opt-in, a person's
+  // press fires \`submit\` here (the page's own handlers run and may cancel
+  // it), and a GET form nobody cancelled is handed to the host as its address
+  // with the fields as the query, the same message a link sends: the host
+  // decides (the Inbox loads the page again with that query). Nothing is ever
+  // posted. On the window in the bubble phase, after the page's own click
+  // handlers, so one that cancelled the click wins. Never while Annotate is
+  // armed: there the press pins the button.
+  function submitterOf(node) {
+    var el = node && node.closest ? node.closest('button, input') : null;
+    if (!el || !el.form || el.disabled) return null;
+    var type = (el.getAttribute('type') || '').toLowerCase();
+    if (el.tagName === 'BUTTON') return type === '' || type === 'submit' ? el : null;
+    return type === 'submit' || type === 'image' ? el : null;
+  }
+  function submitPageForm(e) {
+    if (!pageNavigation || annotateModeActive || e.defaultPrevented || e.button !== 0 || !e.isTrusted) return;
+    var submitter = submitterOf(e.target);
+    if (!submitter) return;
+    var form = submitter.form;
+    // The browser's own submission is refused by the sandbox: this is the only one.
+    e.preventDefault();
+    if (!form.noValidate && !submitter.formNoValidate && form.checkValidity && !form.checkValidity()) {
+      try { form.reportValidity(); } catch (ex) {}
+      return;
+    }
+    var event;
+    try { event = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter }); }
+    catch (ex) { event = new Event('submit', { bubbles: true, cancelable: true }); }
+    if (!form.dispatchEvent(event)) return;
+    var method = (submitter.getAttribute('formmethod') || form.getAttribute('method') || 'get').toLowerCase();
+    if (method !== 'get') return;
+    var action = submitter.getAttribute('formaction');
+    if (action === null) action = form.getAttribute('action');
+    action = (action || '').trim();
+    if (/^javascript:/i.test(action)) return;
+    var data;
+    try { data = new FormData(form, submitter); } catch (ex) { data = new FormData(form); }
+    var query = new URLSearchParams();
+    data.forEach(function(value, key) { if (typeof value === 'string') query.append(key, value); });
+    var path = action.split('#')[0].split('?')[0];
+    // Through the link guard, as a form's address (see "Links go out through the link guard").
+    sendOnLinkPort({ type: PREFIX + 'link-click', href: (path + '?' + query.toString()).slice(0, 2048) }, 'form');
+  }
+  if (!LIVE) window.addEventListener('click', submitPageForm, false);
 
   document.addEventListener('click', function(e) {
     if (!annotateModeActive || currentInputMethod !== 'pinpoint') return;
@@ -3081,7 +5401,12 @@ export const BRIDGE_SCRIPT = `(function() {
     // and mousedown clears a prior pin's leftover selection, so stale
     // selection state never blocks the next plain re-pin click. One-shot:
     // only the drag's own trailing click is suppressed.
-    if (dragEndedClick) { dragEndedClick = false; return; }
+    if (dragEndedClick) {
+      dragEndedClick = false;
+      // Never a navigation either (a live app's link would otherwise follow).
+      if (navigableLinkHref(e.target)) e.preventDefault();
+      return;
+    }
     // Shift-click while an ARMED pinpoint draft is open: toggle the element
     // in/out of the SAME draft comment instead of replacing the selection.
     // Unarmed drafts (modes the parent does not mirror, e.g. quickLabel)
@@ -3095,6 +5420,9 @@ export const BRIDGE_SCRIPT = `(function() {
       if (multiEl) toggleMultiTarget(multiEl, { x: e.clientX, y: e.clientY });
       return;
     }
+    // A plain click on a link follows it (the link handler above posted it;
+    // in a live app the browser navigates for real). The modifier pins it.
+    if (isFollowableHref(navigableLinkHref(e.target)) && !armedClickPins(e)) return;
     // Click what the hover box shows: the currently hovered element is the
     // target the user aimed at. Fall back to a fresh hit-test at the click
     // point (e.g. a click with no preceding mousemove).
@@ -3122,12 +5450,36 @@ export const BRIDGE_SCRIPT = `(function() {
     window.getSelection().removeAllRanges();
     renderAnnotationOverlay();
   }
+  // An Escape in Interact that the page did not use (no handler cancelled it
+  // or stopped it on its way up, focus not in one of its text fields) is
+  // offered to the host as page-escape, after every handler had its turn: the
+  // Inbox leaves full screen with it. The page still got the key first.
+  var escapeReachedWindow = null;
+  window.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') escapeReachedWindow = e;
+  });
+  function offerUnusedEscape(e) {
+    if (e.repeat || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    var t = e.target;
+    if (t && t.nodeType === 1) {
+      var tag = t.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) return;
+      if (t.closest && t.closest('[contenteditable]:not([contenteditable="false"])')) return;
+    }
+    // The page's own dialog closes on this Escape (the browser's default, not a handler).
+    if (document.querySelector('dialog[open]')) return;
+    setTimeout(function() {
+      if (escapeReachedWindow !== e || e.defaultPrevented) return;
+      postToParent({ type: PREFIX + 'page-escape' });
+    }, 0);
+  }
   document.addEventListener('keydown', function(e) {
-    if (e.key !== 'Escape' || vimEnabled) return;
+    if (e.key !== 'Escape' || vimEnabled || e.isComposing || e.keyCode === 229) return;
     if (!annotateModeActive) {
       // Interact mode: Esc belongs to the page — except an open drag-comment
       // draft (drag-selection stays live in Interact) still closes first.
       if (pendingSelection) closePendingDraft();
+      else offerUnusedEscape(e);
       return;
     }
     if (pendingSelection) {
@@ -3142,16 +5494,56 @@ export const BRIDGE_SCRIPT = `(function() {
     }
   });
 
-  // Mod+Shift+A toggles Interact/Annotate from inside the iframe (the parent
-  // registers the same chord, but focus usually lives in here on live apps).
-  // Capture phase so the page cannot swallow the reserved chord; the parent
-  // answers with set-annotate-mode.
+  // The two reserved header chords, mirrored from inside the iframe (the
+  // parent registers both, but focus usually lives in here on live apps):
+  // Mod+Shift+A toggles Interact/Annotate, Mod+Shift+X shows/hides the
+  // floating tools over the page. Capture phase so the page cannot swallow
+  // them; the parent owns both states and answers annotate with
+  // set-annotate-mode. Disarming tears down any pending draft through that
+  // same set-annotate-mode(false) handler, exactly as Esc does.
   document.addEventListener('keydown', function(e) {
     if (!(e.metaKey || e.ctrlKey) || !e.shiftKey || e.altKey) return;
-    if (e.key !== 'a' && e.key !== 'A') return;
+    var message = null;
+    if (e.key === 'a' || e.key === 'A') message = 'annotate-toggle';
+    else if (e.key === 'x' || e.key === 'X') message = 'tools-toggle';
+    if (!message) return;
     e.preventDefault();
-    postToParent({ type: PREFIX + 'annotate-toggle' });
+    postToParent({ type: PREFIX + message });
   }, true);
+
+  // A plain ] or [: the host may step to its next or previous file (the
+  // Inbox steps through a thread's attachments). While armed (Annotate), at
+  // once; in Interact only one the page did not use (no handler cancelled it
+  // or stopped it on its way up), offered after every handler had its turn,
+  // as an unused Escape is. Never while the page's focus is in a text field,
+  // with a modifier, on auto-repeat or mid-composition. The page still
+  // receives the key; a host without a step handler ignores the message.
+  // Capture phase, like the chords above.
+  var stepKeyReachedWindow = null;
+  window.addEventListener('keydown', function(e) {
+    if (e.key === ']' || e.key === '[') stepKeyReachedWindow = e;
+  });
+  function offerStepKey(e) {
+    if (e.key !== ']' && e.key !== '[') return;
+    if (vimEnabled) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing) return;
+    var t = e.target;
+    if (t && t.nodeType === 1) {
+      var tag = t.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) return;
+      if (t.closest && t.closest('[contenteditable]:not([contenteditable="false"])')) return;
+    }
+    var message = { type: PREFIX + 'step', dir: e.key === ']' ? 1 : -1 };
+    if (annotateModeActive) {
+      postToParent(message);
+      return;
+    }
+    setTimeout(function() {
+      if (stepKeyReachedWindow !== e || e.defaultPrevented) return;
+      postToParent(message);
+    }, 0);
+  }
+  document.addEventListener('keydown', offerStepKey, true);
 
   // Author opt-in: a plain click on any element tagged [data-annotate] pops the
   // toolbar — no pinpoint mode. Lets an HTML doc (e.g. a flow graph) wire its own
@@ -4016,6 +6408,29 @@ export const BRIDGE_SCRIPT = `(function() {
     if (document.body) document.body.removeAttribute('data-plannotator-vim-focus-owner');
   }
 
+  // Selected markup for the parent's rich-text Copy button, built only when
+  // the button is pressed (rich-copy-request). Keeps the enclosing formatting
+  // that cloneContents omits for text endpoints (the same semantic ancestors
+  // selectionRangeToHtml keeps) and absolutizes links.
+  function htmlForRange(range) {
+    var holder = document.createElement('div');
+    var fragment = range.cloneContents();
+    var ancestor = range.commonAncestorContainer.nodeType === 1
+      ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement;
+    while (ancestor && ancestor !== document.body) {
+      if (ancestor.matches('a,b,blockquote,code,del,em,h1,h2,h3,h4,h5,h6,i,li,ol,p,pre,s,strong,sub,sup,table,tbody,td,tfoot,th,thead,tr,u,ul')) {
+        var wrapper = ancestor.cloneNode(false);
+        while (fragment.firstChild) wrapper.appendChild(fragment.firstChild);
+        fragment.appendChild(wrapper);
+      }
+      ancestor = ancestor.parentElement;
+    }
+    holder.appendChild(fragment);
+    var links = holder.querySelectorAll('a[href]');
+    for (var i = 0; i < links.length; i++) links[i].setAttribute('href', links[i].href);
+    return holder.innerHTML;
+  }
+
   function copyVimText(text) {
     if (!text) return;
     postToParent({
@@ -4345,7 +6760,7 @@ export const BRIDGE_SCRIPT = `(function() {
     // document keeps focus — so the iframe must relinquish it. parent.focus() is
     // allowed cross-origin (like postMessage); also drop the active element.
     try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (ex) {}
-    try { parent.focus(); } catch (ex) {}
+    try { EDITOR.focus(); } catch (ex) {}
   });
 
   // --- Helpers ---
@@ -4422,7 +6837,10 @@ export const BRIDGE_SCRIPT = `(function() {
       for (var i = 0; i < mutations.length; i++) {
         if (!isOverlayOnlyMutation(mutations[i])) {
           domGeneration += 1; // page text may have changed: unlock dead-target re-search
-          if (reconcileHasWork()) schedulePinpointReconcile();
+          if (reconcileHasWork()) {
+            if (annRecords.length) noteRevivals(mutations, annRecords);
+            schedulePinpointReconcile();
+          }
           return;
         }
       }
@@ -4573,16 +6991,21 @@ export const BRIDGE_SCRIPT = `(function() {
 
   function onReady() {
     if (typeof ResizeObserver !== 'undefined' && document.body) {
-      new ResizeObserver(function() {
+      var resizeObserver = new ResizeObserver(function() {
         postResize();
+        postContentWidth();
         scheduleVimUiUpdate();
         schedulePinpointReconcile();
-      }).observe(document.body);
+      });
+      resizeObserver.observe(document.body);
+      // A collapsed margin changing moves body without resizing it; the root
+      // box does resize then. (An html{height:100%} root resizes with the
+      // frame instead, which re-measures the same height and posts nothing.)
+      resizeObserver.observe(document.documentElement);
     }
     watchPageMutations();
-    // Armed is the default on both surfaces, and live sessions default to
-    // pinpoint: show the cursor affordance immediately instead of waiting for
-    // the parent's first set-input-method/set-annotate-mode round trip.
+    // Show the start mode's cursor affordance now (live sessions default to
+    // pinpoint) instead of waiting for the parent's first round trip.
     updatePinpointCursor();
     var readyMsg = { type: PREFIX + 'ready', protocolVersion: ${BRIDGE_PROTOCOL_VERSION} };
     if (LIVE) readyMsg.pageUrl = currentPageUrl();

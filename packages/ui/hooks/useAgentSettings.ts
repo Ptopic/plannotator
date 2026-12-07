@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { resolveEffortChoice, resolveModelChoice } from '@plannotator/core/model-catalog';
 import { getItem, setItem } from '../utils/storage';
-import { clampCodexReasoning } from '../utils/codexModels';
+import type { ModelCatalog, ModelCatalogs } from './useModelCatalogs';
 
 const COOKIE_KEY = 'plannotator.agents';
 
@@ -16,24 +17,27 @@ const COOKIE_KEY = 'plannotator.agents';
 // would clobber writes exactly like before.
 const settingsListeners = new Set<(s: AgentSettingsState) => void>();
 
-export const DEFAULT_CLAUDE_MODEL = 'claude-opus-5';
+// Claude defaults are the CLI's latest-resolving aliases, so they never go
+// stale. Codex defaults are '' — "the model Codex's own list marks default",
+// resolved against the discovered catalog (see useModelCatalogs).
+export const DEFAULT_CLAUDE_MODEL = 'opus';
 export const DEFAULT_CLAUDE_EFFORT = 'high';
-// gpt-5.3-codex is deprecated (ChatGPT-account Codex rejects it outright) —
-// default to the current flagship everywhere.
-export const DEFAULT_CODEX_MODEL = 'gpt-5.5';
+export const DEFAULT_CODEX_MODEL = '';
 export const DEFAULT_CODEX_REASONING = 'high';
 export const DEFAULT_CODEX_FAST = false;
-export const DEFAULT_TOUR_CLAUDE_MODEL = 'sonnet';
-export const DEFAULT_TOUR_CLAUDE_EFFORT = 'medium';
-export const DEFAULT_TOUR_CODEX_MODEL = 'gpt-5.5';
-export const DEFAULT_TOUR_CODEX_REASONING = 'medium';
-export const DEFAULT_TOUR_CODEX_FAST = false;
 export const DEFAULT_GUIDE_CLAUDE_MODEL = 'sonnet';
-// Guide defaults run LOWER effort than tour/review on purpose: a guide is an
+// Guide defaults run LOWER effort than review on purpose: a guide is an
 // orientation doc the reviewer is actively waiting on, and newer models at
-// low effort chapter a diff well. Guide-scoped only — tour/review keep medium.
+// low effort chapter a diff well. Guide-scoped only.
 export const DEFAULT_GUIDE_CLAUDE_EFFORT = 'low';
-export const DEFAULT_GUIDE_CODEX_MODEL = 'gpt-5.5';
+export const DEFAULT_GUIDE_CODEX_MODEL = '';
+/**
+ * The Codex model a guide uses for a user who has not picked one (saved ''),
+ * when the resolved catalog offers it; otherwise Codex's own marked default.
+ * A resolution preference only, never written to the cookie, so a saved pick
+ * always wins. Guide-scoped: review keeps Codex's default.
+ */
+export const PREFERRED_GUIDE_CODEX_MODEL = 'gpt-6-luna';
 export const DEFAULT_GUIDE_CODEX_REASONING = 'low';
 // No DEFAULT_GUIDE_CODEX_FAST: fast mode is deliberately not offered for
 // guide (product decision — see AgentsTab's guide codex config block), so
@@ -106,10 +110,8 @@ interface CopilotSection {
   model: string; // '' (default) or a model id from `copilot help config`
 }
 
-export type AgentMode = 'review' | 'tour' | 'guide';
+export type AgentMode = 'review' | 'guide';
 export type AgentEngine = 'claude' | 'codex';
-// Review-only engine union. Tour stays on the narrow AgentEngine so its
-// exhaustive Record<AgentEngine, ...> maps remain valid without change.
 export type ReviewEngine = AgentEngine | 'cursor' | 'opencode' | 'pi' | 'copilot';
 
 interface AgentSettingsState {
@@ -119,7 +121,6 @@ interface AgentSettingsState {
   // its own default (e.g. Claude runs one review, Cursor another) — mirrors how
   // `model` is per-engine. The current value is reviewProfileByEngine[reviewEngine].
   reviewProfileByEngine: Record<ReviewEngine, string>;
-  tourEngine: AgentEngine;
   // Guide runs on the wide union: marker engines (cursor/opencode) generate
   // guides via the marker-block JSON contract, same as marker review jobs.
   guideEngine: ReviewEngine;
@@ -129,8 +130,6 @@ interface AgentSettingsState {
   opencode: OpencodeSection;
   pi: PiSection;
   copilot: CopilotSection;
-  tourClaude: ClaudeSection;
-  tourCodex: CodexSection;
   guideClaude: ClaudeSection;
   guideCodex: CodexSection;
   // Guide-scoped marker-engine settings — kept separate from cursor/opencode/pi
@@ -157,7 +156,6 @@ const initialState: AgentSettingsState = {
     pi: BUILTIN_DEFAULT_PROFILE,
     copilot: BUILTIN_DEFAULT_PROFILE,
   },
-  tourEngine: 'claude',
   guideEngine: 'claude',
   claude: { model: DEFAULT_CLAUDE_MODEL, perModel: {} },
   codex: { model: DEFAULT_CODEX_MODEL, perModel: {} },
@@ -165,8 +163,6 @@ const initialState: AgentSettingsState = {
   opencode: { model: DEFAULT_OPENCODE_MODEL },
   pi: { model: DEFAULT_PI_MODEL, thinking: DEFAULT_PI_THINKING },
   copilot: { model: DEFAULT_COPILOT_MODEL },
-  tourClaude: { model: DEFAULT_TOUR_CLAUDE_MODEL, perModel: {} },
-  tourCodex: { model: DEFAULT_TOUR_CODEX_MODEL, perModel: {} },
   guideClaude: { model: DEFAULT_GUIDE_CLAUDE_MODEL, perModel: {} },
   guideCodex: { model: DEFAULT_GUIDE_CODEX_MODEL, perModel: {} },
   guideCursor: { model: DEFAULT_GUIDE_CURSOR_MODEL },
@@ -175,66 +171,16 @@ const initialState: AgentSettingsState = {
   guideCopilot: { model: DEFAULT_GUIDE_COPILOT_MODEL },
 };
 
-// One-shot migration: drop any cached "none" codex reasoning entries. The
-// dropdown no longer offers "None" (codex-rs rejects it as a config value);
-// fall back to the default instead of shipping an invalid flag. Saved
-// "minimal" entries migrate to "low": no current Codex model supports
-// minimal, and low is the nearest effort that every model does.
-export function sanitizeCodexPerModel(
-  perModel: Record<string, { reasoning: string; fast: boolean }> | undefined,
-): Record<string, { reasoning: string; fast: boolean }> {
-  if (!perModel) return {};
-  const out: Record<string, { reasoning: string; fast: boolean }> = {};
-  for (const [model, entry] of Object.entries(perModel)) {
-    if (!entry || typeof entry !== 'object') continue;
-    if (entry.reasoning === 'none') {
-      if (entry.fast) out[model] = { reasoning: DEFAULT_CODEX_REASONING, fast: true };
-      continue;
-    }
-    if (entry.reasoning === 'minimal') {
-      out[model] = { ...entry, reasoning: 'low' };
-      continue;
-    }
-    out[model] = entry;
-  }
-  return out;
-}
-
-// Saved model IDs that migrate to a direct replacement: the stale gpt-5.6
-// slug (renamed to -sol when the tiered family shipped) and gpt-5.1-codex-mini
-// (API shutdown 2026-07-23; gpt-5.4-mini is OpenAI's recommended replacement).
-const RENAMED_CODEX_MODELS: Record<string, string> = {
-  'gpt-5.6': 'gpt-5.6-sol',
-  'gpt-5.1-codex-mini': 'gpt-5.4-mini',
-};
-
-// Saved model IDs with no direct replacement — migrate to the surface's
-// fallback. gpt-5.3-codex is rejected outright by ChatGPT-account Codex;
-// gpt-5.2-codex and gpt-5.1-codex-max hit the API-level shutdown on
-// 2026-07-23 (OpenAI recommends gpt-5.5, which every fallback already is).
-const RETIRED_CODEX_MODELS = new Set(['gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5.1-codex-max']);
-
-// One-shot model migrations for a saved Codex section. Keep its per-model
-// preferences aligned with the canonical model ID while sanitizing them.
-export function migrateCodexSection(
-  section: { model?: unknown; perModel?: Record<string, { reasoning: string; fast: boolean }> } | undefined,
+// A saved Claude/Codex section. Stale model ids are NOT migrated here: they
+// are resolved against the discovered catalog at read time (effectiveModel).
+function parseModelSection<P>(
+  section: { model?: unknown; perModel?: unknown } | undefined,
   fallback: string,
-): CodexSection {
-  const perModel = sanitizeCodexPerModel(section?.perModel);
-  for (const [legacy, replacement] of Object.entries(RENAMED_CODEX_MODELS)) {
-    const legacyPreference = perModel[legacy];
-    if (legacyPreference) {
-      perModel[replacement] ??= legacyPreference;
-      delete perModel[legacy];
-    }
-  }
-
-  const savedModel = section?.model;
-  const model =
-    typeof savedModel !== 'string' || RETIRED_CODEX_MODELS.has(savedModel)
-      ? fallback
-      : (RENAMED_CODEX_MODELS[savedModel] ?? savedModel);
-  return { model, perModel };
+): { model: string; perModel: Record<string, P> } {
+  return {
+    model: typeof section?.model === 'string' ? section.model : fallback,
+    perModel: (section?.perModel as Record<string, P> | undefined) ?? {},
+  };
 }
 
 function parseEngine(value: unknown): AgentEngine {
@@ -250,7 +196,7 @@ function parseReviewEngine(value: unknown): ReviewEngine {
 }
 
 function parseMode(value: unknown): AgentMode | undefined {
-  if (value === 'review' || value === 'tour' || value === 'guide') return value;
+  if (value === 'review' || value === 'guide') return value;
   return undefined;
 }
 
@@ -278,13 +224,9 @@ function readCookie(): AgentSettingsState {
       selectedMode: parseMode(parsed.selectedMode) ?? initialState.selectedMode,
       reviewEngine: parseReviewEngine(parsed.reviewEngine),
       reviewProfileByEngine: parseReviewProfileByEngine(parsed),
-      tourEngine: parseEngine(parsed.tourEngine),
       guideEngine: parseReviewEngine(parsed.guideEngine),
-      claude: {
-        model: typeof parsed.claude?.model === 'string' ? parsed.claude.model : DEFAULT_CLAUDE_MODEL,
-        perModel: parsed.claude?.perModel ?? {},
-      },
-      codex: migrateCodexSection(parsed.codex, DEFAULT_CODEX_MODEL),
+      claude: parseModelSection(parsed.claude, DEFAULT_CLAUDE_MODEL),
+      codex: parseModelSection(parsed.codex, DEFAULT_CODEX_MODEL),
       cursor: {
         model: typeof parsed.cursor?.model === 'string' ? parsed.cursor.model : DEFAULT_CURSOR_MODEL,
       },
@@ -298,16 +240,8 @@ function readCookie(): AgentSettingsState {
       copilot: {
         model: typeof parsed.copilot?.model === 'string' ? parsed.copilot.model : DEFAULT_COPILOT_MODEL,
       },
-      tourClaude: {
-        model: typeof parsed.tourClaude?.model === 'string' ? parsed.tourClaude.model : DEFAULT_TOUR_CLAUDE_MODEL,
-        perModel: parsed.tourClaude?.perModel ?? {},
-      },
-      tourCodex: migrateCodexSection(parsed.tourCodex, DEFAULT_TOUR_CODEX_MODEL),
-      guideClaude: {
-        model: typeof parsed.guideClaude?.model === 'string' ? parsed.guideClaude.model : DEFAULT_GUIDE_CLAUDE_MODEL,
-        perModel: parsed.guideClaude?.perModel ?? {},
-      },
-      guideCodex: migrateCodexSection(parsed.guideCodex, DEFAULT_GUIDE_CODEX_MODEL),
+      guideClaude: parseModelSection(parsed.guideClaude, DEFAULT_GUIDE_CLAUDE_MODEL),
+      guideCodex: parseModelSection(parsed.guideCodex, DEFAULT_GUIDE_CODEX_MODEL),
       guideCursor: {
         model: typeof parsed.guideCursor?.model === 'string' ? parsed.guideCursor.model : DEFAULT_GUIDE_CURSOR_MODEL,
       },
@@ -327,7 +261,34 @@ function readCookie(): AgentSettingsState {
   }
 }
 
-export function useAgentSettings() {
+/**
+ * The model a launch actually uses: the saved pick when the catalog offers it,
+ * else the surface default, else the catalog's own default. Resolved at read
+ * time (the saved cookie is never rewritten), and only once the catalog has
+ * settled — before that the saved pick is used as-is.
+ */
+export function effectiveModel(catalog: ModelCatalog | undefined, saved: string, surfaceDefault: string): string {
+  return catalog?.settled ? resolveModelChoice(saved, catalog.models, surfaceDefault) : saved;
+}
+
+/** The effort a launch uses: clamped to what the effective model accepts ('' = none). */
+export function effectiveEffort(catalog: ModelCatalog | undefined, model: string, effort: string): string {
+  return catalog?.settled ? resolveEffortChoice(effort, catalog.models, model) : effort;
+}
+
+/**
+ * Fast mode only for a model that offers it, and never carried over to a
+ * DIFFERENT model that replaced a stale saved pick (the fast choice was made
+ * for the old model). A saved '' is "the tool's default", not a replacement.
+ */
+export function effectiveFast(catalog: ModelCatalog | undefined, savedModel: string, model: string, fast: boolean): boolean {
+  if (!fast || !catalog?.settled) return fast;
+  if (savedModel && savedModel !== model) return false;
+  const entry = catalog.models.find((m) => m.id === model);
+  return entry ? entry.fastMode === true : fast;
+}
+
+export function useAgentSettings(catalogs?: ModelCatalogs) {
   const [state, setState] = useState<AgentSettingsState>(readCookie);
   // Serialized form of the state this instance knows is already persisted
   // and broadcast. The persist effect compares VALUES against this instead
@@ -386,10 +347,6 @@ export function useAgentSettings() {
     }));
   }, []);
 
-  const setTourEngine = useCallback((engine: AgentEngine) => {
-    setState((s) => ({ ...s, tourEngine: engine }));
-  }, []);
-
   const setGuideEngine = useCallback((engine: ReviewEngine) => {
     setState((s) => ({ ...s, guideEngine: engine }));
   }, []);
@@ -399,7 +356,7 @@ export function useAgentSettings() {
   }, []);
 
   const patchClaude = useCallback(
-    (section: 'claude' | 'tourClaude' | 'guideClaude', patch: Partial<{ effort: string }>) => {
+    (section: 'claude' | 'guideClaude', patch: Partial<{ effort: string }>) => {
       setState((s) => {
         const cur = s[section];
         const prev = cur.perModel[cur.model] ?? { effort: '' };
@@ -444,20 +401,32 @@ export function useAgentSettings() {
     setState((s) => ({ ...s, copilot: { ...s.copilot, model } }));
   }, []);
 
+  /**
+   * Write a Codex setting for the model the picker SHOWS. When resolution
+   * replaced a stale saved model with a different one, the section is re-keyed
+   * to the shown model (seeded with the values shown for it), since a setting
+   * stored under the stale id would never apply (effectiveFast drops fast
+   * across a replacement). A saved '' ("the tool's default") is kept.
+   */
   const patchCodex = useCallback(
     (
-      section: 'codex' | 'tourCodex' | 'guideCodex',
+      section: 'codex' | 'guideCodex',
       patch: Partial<{ reasoning: string; fast: boolean }>,
       defaults: { reasoning: string; fast: boolean },
+      shown: { model: string; reasoning: string; fast: boolean },
     ) => {
       setState((s) => {
         const cur = s[section];
-        const prev = cur.perModel[cur.model] ?? defaults;
+        const replaced = !!cur.model && !!shown.model && shown.model !== cur.model;
+        const model = replaced ? shown.model : cur.model;
+        const prev =
+          cur.perModel[model] ?? (replaced ? { reasoning: shown.reasoning, fast: shown.fast } : defaults);
         return {
           ...s,
           [section]: {
             ...cur,
-            perModel: { ...cur.perModel, [cur.model]: { ...prev, ...patch } },
+            model,
+            perModel: { ...cur.perModel, [model]: { ...prev, ...patch } },
           },
         };
       });
@@ -465,35 +434,31 @@ export function useAgentSettings() {
     [],
   );
 
+  // Effective (launchable) values, resolved against the discovered catalogs.
+  // Pickers and launch payloads both read these, so what is shown is what runs.
+  const claudeCatalog = catalogs?.claude;
+  const codexCatalog = catalogs?.codex;
+  const claudeModel = effectiveModel(claudeCatalog, state.claude.model, DEFAULT_CLAUDE_MODEL);
+  const claudeEffort = effectiveEffort(claudeCatalog, claudeModel, state.claude.perModel[state.claude.model]?.effort ?? DEFAULT_CLAUDE_EFFORT);
+  const codexModel = effectiveModel(codexCatalog, state.codex.model, DEFAULT_CODEX_MODEL);
+  const codexReasoning = effectiveEffort(codexCatalog, codexModel, state.codex.perModel[state.codex.model]?.reasoning ?? DEFAULT_CODEX_REASONING);
+  const codexFast = effectiveFast(codexCatalog, state.codex.model, codexModel, state.codex.perModel[state.codex.model]?.fast ?? DEFAULT_CODEX_FAST);
+  const guideClaudeModel = effectiveModel(claudeCatalog, state.guideClaude.model, DEFAULT_GUIDE_CLAUDE_MODEL);
+  const guideClaudeEffort = effectiveEffort(claudeCatalog, guideClaudeModel, state.guideClaude.perModel[state.guideClaude.model]?.effort ?? DEFAULT_GUIDE_CLAUDE_EFFORT);
+  const guideCodexModel = effectiveModel(codexCatalog, state.guideCodex.model, PREFERRED_GUIDE_CODEX_MODEL);
+  const guideCodexReasoning = effectiveEffort(codexCatalog, guideCodexModel, state.guideCodex.perModel[state.guideCodex.model]?.reasoning ?? DEFAULT_GUIDE_CODEX_REASONING);
+  // Guide offers no fast toggle; a re-key carries whatever is stored.
+  const guideCodexFast = state.guideCodex.perModel[state.guideCodex.model]?.fast ?? DEFAULT_CODEX_FAST;
+
   const setCodexReasoning = useCallback(
-    (reasoning: string) => patchCodex('codex', { reasoning }, { reasoning: DEFAULT_CODEX_REASONING, fast: DEFAULT_CODEX_FAST }),
-    [patchCodex],
+    (reasoning: string) =>
+      patchCodex('codex', { reasoning }, { reasoning: DEFAULT_CODEX_REASONING, fast: DEFAULT_CODEX_FAST }, { model: codexModel, reasoning: codexReasoning, fast: codexFast }),
+    [patchCodex, codexModel, codexReasoning, codexFast],
   );
   const setCodexFast = useCallback(
-    (fast: boolean) => patchCodex('codex', { fast }, { reasoning: DEFAULT_CODEX_REASONING, fast: DEFAULT_CODEX_FAST }),
-    [patchCodex],
-  );
-
-  const setTourClaudeModel = useCallback((model: string) => {
-    setState((s) => ({ ...s, tourClaude: { ...s.tourClaude, model } }));
-  }, []);
-
-  const setTourClaudeEffort = useCallback(
-    (effort: string) => patchClaude('tourClaude', { effort }),
-    [patchClaude],
-  );
-
-  const setTourCodexModel = useCallback((model: string) => {
-    setState((s) => ({ ...s, tourCodex: { ...s.tourCodex, model } }));
-  }, []);
-
-  const setTourCodexReasoning = useCallback(
-    (reasoning: string) => patchCodex('tourCodex', { reasoning }, { reasoning: DEFAULT_TOUR_CODEX_REASONING, fast: DEFAULT_TOUR_CODEX_FAST }),
-    [patchCodex],
-  );
-  const setTourCodexFast = useCallback(
-    (fast: boolean) => patchCodex('tourCodex', { fast }, { reasoning: DEFAULT_TOUR_CODEX_REASONING, fast: DEFAULT_TOUR_CODEX_FAST }),
-    [patchCodex],
+    (fast: boolean) =>
+      patchCodex('codex', { fast }, { reasoning: DEFAULT_CODEX_REASONING, fast: DEFAULT_CODEX_FAST }, { model: codexModel, reasoning: codexReasoning, fast: codexFast }),
+    [patchCodex, codexModel, codexReasoning, codexFast],
   );
 
   const setGuideClaudeModel = useCallback((model: string) => {
@@ -510,8 +475,9 @@ export function useAgentSettings() {
   }, []);
 
   const setGuideCodexReasoning = useCallback(
-    (reasoning: string) => patchCodex('guideCodex', { reasoning }, { reasoning: DEFAULT_GUIDE_CODEX_REASONING, fast: DEFAULT_CODEX_FAST }),
-    [patchCodex],
+    (reasoning: string) =>
+      patchCodex('guideCodex', { reasoning }, { reasoning: DEFAULT_GUIDE_CODEX_REASONING, fast: DEFAULT_CODEX_FAST }, { model: guideCodexModel, reasoning: guideCodexReasoning, fast: guideCodexFast }),
+    [patchCodex, guideCodexModel, guideCodexReasoning, guideCodexFast],
   );
 
   const setGuideCursorModel = useCallback((model: string) => {
@@ -534,38 +500,28 @@ export function useAgentSettings() {
     setState((s) => ({ ...s, guideCopilot: { ...s.guideCopilot, model } }));
   }, []);
 
-  const claudeEffort = state.claude.perModel[state.claude.model]?.effort ?? DEFAULT_CLAUDE_EFFORT;
-  // Codex reasoning is clamped through the model's supported-effort set: a
-  // saved (or surface-default) effort the selected model doesn't support
-  // snaps to that model's catalog default. Every consumer — the pickers AND
-  // the launch payloads — reads these derived values, so an unsupported
-  // effort can never reach `-c model_reasoning_effort=`.
-  const codexReasoning = clampCodexReasoning(
-    state.codex.model,
-    state.codex.perModel[state.codex.model]?.reasoning ?? DEFAULT_CODEX_REASONING,
-  );
-  const codexFast = state.codex.perModel[state.codex.model]?.fast ?? DEFAULT_CODEX_FAST;
-  const tourClaudeEffort = state.tourClaude.perModel[state.tourClaude.model]?.effort ?? DEFAULT_TOUR_CLAUDE_EFFORT;
-  const tourCodexReasoning = clampCodexReasoning(
-    state.tourCodex.model,
-    state.tourCodex.perModel[state.tourCodex.model]?.reasoning ?? DEFAULT_TOUR_CODEX_REASONING,
-  );
-  const tourCodexFast = state.tourCodex.perModel[state.tourCodex.model]?.fast ?? DEFAULT_TOUR_CODEX_FAST;
-  const guideClaudeEffort = state.guideClaude.perModel[state.guideClaude.model]?.effort ?? DEFAULT_GUIDE_CLAUDE_EFFORT;
-  const guideCodexReasoning = clampCodexReasoning(
-    state.guideCodex.model,
-    state.guideCodex.perModel[state.guideCodex.model]?.reasoning ?? DEFAULT_GUIDE_CODEX_REASONING,
-  );
-
   return {
+    savedModels: {
+      claude: state.claude.model,
+      codex: state.codex.model,
+      cursor: state.cursor.model,
+      opencode: state.opencode.model,
+      pi: state.pi.model,
+      copilot: state.copilot.model,
+      guideClaude: state.guideClaude.model,
+      guideCodex: state.guideCodex.model,
+      guideCursor: state.guideCursor.model,
+      guideOpencode: state.guideOpencode.model,
+      guidePi: state.guidePi.model,
+      guideCopilot: state.guideCopilot.model,
+    },
     selectedMode: state.selectedMode,
     reviewEngine: state.reviewEngine,
     reviewProfileId: state.reviewProfileByEngine[state.reviewEngine] ?? BUILTIN_DEFAULT_PROFILE,
-    tourEngine: state.tourEngine,
     guideEngine: state.guideEngine,
-    claudeModel: state.claude.model,
+    claudeModel,
     claudeEffort,
-    codexModel: state.codex.model,
+    codexModel,
     codexReasoning,
     codexFast,
     cursorModel: state.cursor.model,
@@ -573,14 +529,9 @@ export function useAgentSettings() {
     piModel: state.pi.model,
     piThinking: state.pi.thinking,
     copilotModel: state.copilot.model,
-    tourClaudeModel: state.tourClaude.model,
-    tourClaudeEffort,
-    tourCodexModel: state.tourCodex.model,
-    tourCodexReasoning,
-    tourCodexFast,
-    guideClaudeModel: state.guideClaude.model,
+    guideClaudeModel,
     guideClaudeEffort,
-    guideCodexModel: state.guideCodex.model,
+    guideCodexModel,
     guideCodexReasoning,
     guideCursorModel: state.guideCursor.model,
     guideOpencodeModel: state.guideOpencode.model,
@@ -590,7 +541,6 @@ export function useAgentSettings() {
     setSelectedMode,
     setReviewEngine,
     setReviewProfileId,
-    setTourEngine,
     setGuideEngine,
     setClaudeModel,
     setClaudeEffort,
@@ -602,11 +552,6 @@ export function useAgentSettings() {
     setPiModel,
     setPiThinking,
     setCopilotModel,
-    setTourClaudeModel,
-    setTourClaudeEffort,
-    setTourCodexModel,
-    setTourCodexReasoning,
-    setTourCodexFast,
     setGuideClaudeModel,
     setGuideClaudeEffort,
     setGuideCodexModel,

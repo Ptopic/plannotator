@@ -45,8 +45,11 @@ export function getAgentJobAnnotationContext(
   diffContext?: AgentJobDiffContext,
 ): AgentJobAnnotationContext {
   if (!diffContext) return {};
-  if (diffContext.mode.startsWith("commit:")) {
-    const commitSha = diffContext.mode.slice("commit:".length);
+  // `commit:<sha>` (git) and `jj-commit:<commit id>` (jj) are the same
+  // single-commit detour; findings anchor to that commit's diff either way.
+  const commitPrefix = ["commit:", "jj-commit:"].find((prefix) => diffContext.mode.startsWith(prefix));
+  if (commitPrefix) {
+    const commitSha = diffContext.mode.slice(commitPrefix.length);
     return commitSha ? { commitSha } : {};
   }
   if (!diffContext.mode.startsWith("gitbutler:")) return {};
@@ -63,11 +66,11 @@ export interface AgentJobInfo {
   id: string;
   /** Source identifier for external annotations — "agent-{id prefix}". */
   source: string;
-  /** Provider that spawned this job — "claude", "codex", "tour", "shell", etc. */
+  /** Provider that spawned this job — "claude", "codex", "guide", "shell", etc. */
   provider: string;
-  /** Underlying engine used (e.g., "claude" or "codex"). Set when provider is "tour". */
+  /** Underlying engine used (e.g., "claude" or "codex"). Set when provider is "guide". */
   engine?: string;
-  /** Model used (e.g., "sonnet", "opus"). Set when provider is "tour" with Claude engine. */
+  /** Model used (e.g., "sonnet", "opus"). Set when provider is "guide" with Claude engine. */
   model?: string;
   /** Claude --effort level (e.g., "low", "medium", "high", "xhigh", "max"). */
   effort?: string;
@@ -89,6 +92,9 @@ export interface AgentJobInfo {
   exitCode?: number;
   /** Last ~500 chars of stderr on failure. */
   error?: string;
+  /** Non-fatal problem worth surfacing on a job that may still be "done"
+   *  (e.g. a Claude job whose every shell command was refused, #1627). */
+  warning?: string;
   /** The actual command that was spawned (for display/debug). */
   command: string[];
   /** Working directory where the process was spawned. */
@@ -111,6 +117,7 @@ export interface AgentJobInfo {
   reviewProfileId?: string;
   /** Resolved review profile label — rides on findings so the UI can show a profile tag. */
   reviewProfileLabel?: string;
+  launchLabel?: string;
   /**
    * Launch-time review-target snapshot for guide jobs (#1112). Guide jobs run
    * for minutes while the session supports mid-generation PR/diff switching,
@@ -194,8 +201,15 @@ export function jobSource(id: string): string {
 /** Calm, provider-neutral failure reason. Never leak schema/CLI internals. */
 export const REVIEW_OUTPUT_FAILED = "Review finished but produced no usable findings.";
 
-/** Flip a job to failed with a calm one-liner (Code Tour precedent). */
+/** Flip a job to failed with a calm one-liner. */
 export function markJobReviewFailed(job: AgentJobInfo, error: string): void {
   job.status = "failed";
   job.error = error;
 }
+
+export function launchLabelOf(sent: unknown, stored: string): string | undefined {
+  if (typeof sent !== "string") return undefined;
+  const label = sent.trim().slice(0, 200);
+  return label && label !== stored ? label : undefined;
+}
+

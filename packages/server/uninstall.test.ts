@@ -13,10 +13,12 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
+import { quoteHookWord, t3HookCommand } from "@plannotator/shared/t3-hook-command";
 import {
   formatPurgeWarning,
   runPlannotatorUninstall,
@@ -142,30 +144,47 @@ describe("Windows PATH scripts", () => {
       // Parser.ParseInput only parses; nothing is executed, so this touches
       // neither the registry nor the environment. Runs on Windows CI and on
       // any dev box with pwsh.
-      for (const [name, script] of Object.entries(scripts)) {
-        const proc = Bun.spawn(
-          [
-            powershell!,
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$errors=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:PLANNOTATOR_TEST_SCRIPT,[ref]$null,[ref]$errors); if($errors.Count -gt 0){$errors | ForEach-Object { Write-Output $_.Message }; exit 1}; exit 0",
-          ],
-          {
-            stdin: "ignore",
-            stdout: "pipe",
-            stderr: "pipe",
-            env: { ...process.env, PLANNOTATOR_TEST_SCRIPT: script },
+      //
+      // One PowerShell parses both scripts: its start is the slow part (on a
+      // loaded Linux runner 0.5 to 2 s each; two starts in a row went past
+      // Bun's 5 s default and failed the lane). Each script's errors are
+      // printed under its name, so a failure still says which one broke.
+      const proc = Bun.spawn(
+        [
+          powershell!,
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          // A missing variable would parse as an empty script with no errors: that fails too.
+          "$bad=0; foreach($name in 'remove','restore'){ $s=[Environment]::GetEnvironmentVariable('PLANNOTATOR_TEST_SCRIPT_' + $name); if([string]::IsNullOrEmpty($s)){ Write-Output ($name + ': no script'); $bad=1; continue }; $errors=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($s,[ref]$null,[ref]$errors); foreach($e in $errors){ Write-Output ($name + ': ' + $e.Message); $bad=1 } }; exit $bad",
+        ],
+        {
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          env: {
+            ...process.env,
+            PLANNOTATOR_TEST_SCRIPT_remove: scripts.remove,
+            PLANNOTATOR_TEST_SCRIPT_restore: scripts.restore,
           },
-        );
-        const [stdout, exitCode] = await Promise.all([
-          new Response(proc.stdout).text(),
-          proc.exited,
-        ]);
-        expect(`${name}: ${stdout.trim()}`).toBe(`${name}: `);
-        expect(exitCode).toBe(0);
-      }
+        },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      // stdout names each parse error; stderr says why PowerShell itself failed, if it did.
+      expect({ errors: stdout.trim(), exitCode, stderr: exitCode === 0 ? "" : stderr.trim() }).toEqual({
+        errors: "",
+        exitCode: 0,
+        stderr: "",
+      });
     },
+    // The two starts this replaced took 0.6 to 3.9 s together on green Test
+    // lanes (12 runs, 2 Nov 2026), and past 5 s on the failed ones: PowerShell's
+    // start is slow on a busy runner, so this leaves it room.
+    15_000,
   );
 });
 
@@ -249,7 +268,154 @@ function snapshotTree(root: string): string[] {
   return snapshot;
 }
 
+/**
+ * A stand-in for a T3 Code per-thread worker: registers itself the way the
+ * real one does (`t3-code/<endpoint>/threads/<thread>/daemon.json`), answers
+ * `/health` and exits on `/stop`.
+ */
+async function startFakeT3Worker(dataDir: string) {
+  const directory = join(dataDir, "t3-code", "e".repeat(64), "threads", "t".repeat(64));
+  mkdirSync(directory, { recursive: true });
+  const script = `
+    const token = "x".repeat(40);
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      if (req.headers.get("authorization") !== "Bearer " + token) return new Response("no", { status: 403 });
+      const path = new URL(req.url).pathname;
+      if (path === "/health") return Response.json({ running: true, endpoint: "http://127.0.0.1:3773/mcp", thread: "thread-a", pid: process.pid });
+      if (path === "/stop") { setTimeout(() => process.exit(0), 20); return Response.json({ stopped: true }); }
+      return new Response("no", { status: 404 });
+    } });
+    await Bun.write(${JSON.stringify(join(directory, "daemon.json"))}, JSON.stringify({ endpoint: "http://127.0.0.1:3773/mcp", thread: "thread-a", pid: process.pid, port: server.port, token }));
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "ignore", stderr: "ignore" });
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(join(directory, "daemon.json")) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  return child;
+}
+
+describe("a leftover usage-counts/ folder (the removed usage counts)", () => {
+  function seed(dataDir: string): string {
+    const dir = join(dataDir, "usage-counts");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "counts.json"), JSON.stringify({ v: 1, days: { "2026-10-23": { decisionMode: { rev: 1, events: { opened: 2 } } } } }));
+    writeFileSync(join(dir, "facts.json"), JSON.stringify({ v: 1, features: { decisionMode: { used: true } } }));
+    return dir;
+  }
+
+  test("a plain uninstall removes it and leaves config.json as it was", async () => {
+    const fixture = createFixture();
+    const dir = seed(fixture.dataDir);
+    writeFileSync(join(fixture.dataDir, "config.json"), JSON.stringify({ usageCounts: false }));
+    const planned = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(planned.planned.filter((line) => line === dir)).toHaveLength(1);
+    expect(existsSync(dir)).toBe(true);
+    await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(existsSync(dir)).toBe(false);
+    expect(JSON.parse(readFileSync(join(fixture.dataDir, "config.json"), "utf-8")).usageCounts).toBe(false);
+  });
+
+  test("the numbers Decision data keeps from deleted threads go with a purge, and stay through a plain uninstall", async () => {
+    const fixture = createFixture();
+    const lines = join(fixture.dataDir, "inbox", "decision-lines.jsonl");
+    writeText(lines);
+    await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(existsSync(lines)).toBe(true);
+    await runPlannotatorUninstall({ purge: true, dryRun: false }, fixture.environment);
+    expect(existsSync(lines)).toBe(false);
+  });
+
+  test("purge removes it, listed once in a dry run", async () => {
+    const fixture = createFixture();
+    const dir = seed(fixture.dataDir);
+    const planned = await runPlannotatorUninstall({ purge: true, dryRun: true }, fixture.environment);
+    expect(planned.planned.filter((line) => line === dir)).toHaveLength(1);
+    await runPlannotatorUninstall({ purge: true, dryRun: false }, fixture.environment);
+    expect(existsSync(dir)).toBe(false);
+  });
+});
+
+describe("the optional T3 Code connection", () => {
+  test("uninstall stops its running workers, and purge removes t3-code/", async () => {
+    const fixture = createFixture();
+    const child = await startFakeT3Worker(fixture.dataDir);
+    try {
+      const planned = await runPlannotatorUninstall({ purge: true, dryRun: true }, fixture.environment);
+      expect(planned.planned.some((line) => line.includes(`Stop the T3 Code companion for thread thread-a (pid ${child.pid})`))).toBe(true);
+      expect(child.exitCode).toBeNull();
+      const result = await runPlannotatorUninstall({ purge: true, dryRun: false }, fixture.environment);
+      expect(result.removed.some((line) => line.includes(`Stopped the T3 Code companion for thread thread-a (pid ${child.pid})`))).toBe(true);
+      expect(await child.exited).toBe(0);
+      expect(existsSync(join(fixture.dataDir, "t3-code"))).toBe(false);
+    } finally {
+      child.kill(); // inbox-guard: own child
+    }
+  });
+
+  test("without a T3 connection, uninstall reports nothing about it", async () => {
+    const fixture = createFixture();
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect([...result.removed, ...result.planned, ...result.warnings, ...result.errors].some((line) => line.includes("T3"))).toBe(false);
+  });
+});
+
+describe("routines' start at login", () => {
+  test("a plain uninstall removes the macOS login item (the file only) and the Linux unit (disabling it)", async () => {
+    for (const platform of ["darwin", "linux"] as const) {
+      const fixture = createFixture({ platform });
+      const path = platform === "darwin" ? join(fixture.homeDir, "Library", "LaunchAgents", "ai.plannotator.inbox.plist") : join(fixture.homeDir, ".config", "systemd", "user", "plannotator-inbox.service");
+      writeText(path);
+      const planned = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+      expect(planned.planned).toContain(`Remove the Inbox's start at login (${path})`);
+      expect(existsSync(path)).toBe(true);
+      const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+      expect(result.removed).toContain(`Removed the Inbox's start at login (${path})`);
+      expect(existsSync(path)).toBe(false);
+      expect(fixture.commandCalls.some((call) => call.command === "launchctl")).toBe(false);
+      if (platform === "linux") expect(fixture.commandCalls.find((call) => call.command === "systemctl")?.args.at(-1)).toBe("plannotator-inbox.service");
+    }
+  });
+
+  test("with none, uninstall says nothing of it", async () => {
+    const fixture = createFixture({ platform: "darwin" });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect([...result.removed, ...result.planned].some((line) => line.includes("start at login"))).toBe(false);
+  });
+});
+
 describe("default uninstall", () => {
+  test("removes the optional T3 hook only for the installed binary, preserving other Bash hooks", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    writeText(binary);
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    const customHooks = [
+      { type: "command", command: "my-custom-hook" },
+      { type: "command", command: t3HookCommand("/custom/plannotator", fixture.dataDir) },
+    ];
+    writeJson(settings, {
+      theme: "dark",
+      hooks: { PreToolUse: [{ matcher: "Bash", hooks: [
+        { type: "command", command: t3HookCommand(binary, fixture.dataDir), timeout: 10 },
+        // A hook from an earlier build, with the old SDK-only gate (before `t3-code`): removed too.
+        { type: "command", command: `case "$CLAUDE_CODE_ENTRYPOINT" in sdk*) PLANNOTATOR_DATA_DIR=${quoteHookWord(fixture.dataDir)} ${quoteHookWord(binary)} t3-hook;; esac`, timeout: 10 },
+        ...customHooks,
+      ] }] },
+    });
+    // The backup `t3-hook install` keeps of settings before its first change.
+    const backup = `${settings}.plannotator-t3.bak`;
+    writeText(backup);
+    const planned = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(planned.planned).toContain(backup);
+    expect(existsSync(backup)).toBe(true);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(true);
+    expect(readJson(settings)).toEqual({
+      theme: "dark", hooks: { PreToolUse: [{ matcher: "Bash", hooks: customHooks }] },
+    });
+    expect(existsSync(backup)).toBe(false);
+    expect(result.removed).toContain(backup);
+  });
+
   test("removes recognized installer components and preserves local data", async () => {
     const fixture = createFixture();
     const { homeDir, dataDir } = fixture;
@@ -268,7 +434,7 @@ describe("default uninstall", () => {
       join(dataDir, "vendor", "agent-terminal", "webtui-0.0.9", "server.js"),
     );
     writeText(
-      join(dataDir, "vendor", "call-flow", "calldiff-0.4.1", "package.json"),
+      join(dataDir, "vendor", "call-flow", "calldiff-0.6.0", "package.json"),
     );
     writeText(join(dataDir, "vendor", "other-tool", "keep.txt"));
     writeText(join(dataDir, "install-prefs"), "full\n");
@@ -278,6 +444,7 @@ describe("default uninstall", () => {
       "plannotator-review",
       "plannotator-annotate",
       "plannotator-last",
+      "plannotator-inbox",
       // The knowledge-layer CLI reference skill, installed to the same scopes.
       "plannotator",
     ]) {
@@ -308,6 +475,38 @@ describe("default uninstall", () => {
     );
     writeText(
       join(homeDir, ".kiro", "skills", "plannotator-setup-goal", "SKILL.md"),
+    );
+
+    // Vibe: a hooks.toml holding both a user hook and the installer's
+    // managed block, plus installed skills. The managed block must be
+    // stripped and the user hook preserved.
+    const vibeHooks = join(homeDir, ".vibe", "hooks.toml");
+    writeText(
+      vibeHooks,
+      [
+        '[[hooks]]',
+        'name = "my-own-hook"',
+        'type = "pre_tool"',
+        'match = "write_file"',
+        'command = "/usr/local/bin/notify"',
+        "",
+        "# >>> plannotator-managed-vibe-hooks (managed; do not edit) >>>",
+        "[[hooks]]",
+        'name = "plannotator-exit-plan-mode"',
+        'type = "pre_tool"',
+        'match = "exit_plan_mode"',
+        `command = ${JSON.stringify(join(homeDir, ".local", "bin", "plannotator"))}`,
+        "timeout = 345600",
+        'description = "Plannotator plan review (managed)"',
+        "# <<< plannotator-managed-vibe-hooks <<<",
+      ].join("\n"),
+    );
+    writeText(
+      join(homeDir, ".vibe", "skills", "plannotator-review", "SKILL.md"),
+    );
+    writeText(
+      join(homeDir, ".vibe", "skills", "my-custom-skill", "SKILL.md"),
+      "user's own",
     );
     const openCodePackageCache = join(
       homeDir,
@@ -354,7 +553,30 @@ describe("default uninstall", () => {
       "opencode",
       "0.25.1@@@1",
     );
+    // OpenCode 2 caches npm plugins at <cache>/opencode/npm/<name>@<spec>/<generation>/.
+    const openCode2PluginCache = join(
+      homeDir,
+      ".cache",
+      "opencode",
+      "npm",
+      "@plannotator",
+      "opencode@latest",
+      "1790000000000",
+      "package.json",
+    );
+    const openCode2UnrelatedCache = join(
+      homeDir,
+      ".cache",
+      "opencode",
+      "npm",
+      "@plannotator",
+      "pi-extension@latest",
+      "1790000000000",
+      "package.json",
+    );
     writeText(openCodePackageCache);
+    writeText(openCode2PluginCache);
+    writeText(openCode2UnrelatedCache);
     writeText(unrelatedScopedCache);
     writeText(unrelatedBunCache);
     writeText(bunOpenCodeVersionCache);
@@ -423,6 +645,14 @@ describe("default uninstall", () => {
     writeText(
       join(homeDir, ".gemini", "commands", "plannotator-review.toml"),
     );
+    // /plannotator-inbox: Gemini command, OpenCode stub, Kiro and Vibe skills.
+    writeText(join(homeDir, ".gemini", "commands", "plannotator-inbox.toml"));
+    writeText(join(alternateConfig, "opencode", "commands", "plannotator-inbox.md"));
+    writeText(join(homeDir, ".kiro", "skills", "plannotator-inbox", "SKILL.md"));
+    writeText(join(homeDir, ".vibe", "skills", "plannotator-inbox", "SKILL.md"));
+    // The installer never wrote a Claude command of that name: one there is the person's.
+    const ownInboxCommand = join(homeDir, ".claude", "commands", "plannotator-inbox.md");
+    writeText(ownInboxCommand, "my own command");
 
     const conventionalOpenCode = join(
       homeDir,
@@ -477,8 +707,27 @@ describe("default uninstall", () => {
     expect(existsSync(join(homeDir, ".agents", "skills", "plannotator-compound"))).toBe(true);
     expect(existsSync(join(homeDir, ".agents", "skills", "plannotator-archive"))).toBe(false);
     expect(existsSync(join(homeDir, ".kiro", "skills", "plannotator-setup-goal"))).toBe(false);
+    expect(existsSync(join(homeDir, ".vibe", "skills", "plannotator-review"))).toBe(false);
+    expect(existsSync(join(homeDir, ".vibe", "skills", "my-custom-skill"))).toBe(true);
+    for (const installed of [
+      join(homeDir, ".claude", "skills", "plannotator-inbox"),
+      join(homeDir, ".agents", "skills", "plannotator-inbox"),
+      join(homeDir, ".kiro", "skills", "plannotator-inbox"),
+      join(homeDir, ".vibe", "skills", "plannotator-inbox"),
+      join(homeDir, ".gemini", "commands", "plannotator-inbox.toml"),
+      join(alternateConfig, "opencode", "commands", "plannotator-inbox.md"),
+    ]) {
+      expect(existsSync(installed)).toBe(false);
+    }
+    expect(readFileSync(ownInboxCommand, "utf8")).toBe("my own command");
+    const vibeHooksAfter = readFileSync(vibeHooks, "utf8");
+    expect(vibeHooksAfter).toContain("my-own-hook");
+    expect(vibeHooksAfter).not.toContain("plannotator-managed-vibe-hooks");
+    expect(vibeHooksAfter).not.toContain("exit_plan_mode");
     expect(existsSync(customStaleLayoutEntry)).toBe(true);
     expect(existsSync(openCodePackageCache)).toBe(false);
+    expect(existsSync(join(homeDir, ".cache", "opencode", "npm", "@plannotator", "opencode@latest"))).toBe(false);
+    expect(existsSync(openCode2UnrelatedCache)).toBe(true);
     expect(existsSync(unrelatedScopedCache)).toBe(true);
     expect(existsSync(unrelatedBunCache)).toBe(true);
     expect(existsSync(bunOpenCodeVersionCache)).toBe(false);
@@ -621,6 +870,27 @@ describe("default uninstall", () => {
     writeJson(join(fixture.homeDir, ".claude", "settings.json"), {
       enabledPlugins: { "plannotator@plannotator": true },
     });
+    // Vibe: a user hook beside the managed block, so the real run would
+    // REWRITE the file rather than delete it (the dry-run must not).
+    const vibeHooks = join(fixture.homeDir, ".vibe", "hooks.toml");
+    writeText(
+      vibeHooks,
+      [
+        "[[hooks]]",
+        'name = "my-own-hook"',
+        'type = "pre_tool"',
+        'match = "write_file"',
+        'command = "/usr/local/bin/notify"',
+        "",
+        "# >>> plannotator-managed-vibe-hooks (managed; do not edit) >>>",
+        "[[hooks]]",
+        'name = "plannotator-exit-plan-mode"',
+        // A TOML string: a Windows path's backslashes are escapes there.
+        `command = ${JSON.stringify(binary)}`,
+        "# <<< plannotator-managed-vibe-hooks <<<",
+        "",
+      ].join("\n"),
+    );
     const before = snapshotTree(fixture.root);
 
     const result = await runPlannotatorUninstall(
@@ -636,9 +906,88 @@ describe("default uninstall", () => {
     expect(result.planned).toContain(
       "Claude Code plugin plannotator@plannotator",
     );
+    expect(result.planned).toContain(
+      `Plannotator Vibe plan-review hook in ${vibeHooks}`,
+    );
     expect(existsSync(binary)).toBe(true);
     expect(fixture.commandCalls).toEqual([]);
     expect(snapshotTree(fixture.root)).toEqual(before);
+  });
+
+  test.each([
+    ["removed with the main plugin", 0],
+    ["a failure there is a warning, never an uninstall error", 1],
+  ] as const)("the plannotator-run companion Plannotator added by itself: %s", async (_name, companionExit) => {
+    const fixture = createFixture();
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    writeJson(settings, { enabledPlugins: { "plannotator@plannotator": true, "plannotator-run@plannotator": true } });
+    const calls: string[] = [];
+
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      {
+        ...fixture.environment,
+        which: (command) => (command === "claude" ? "/fake/claude" : null),
+        runCommand: async (command, args) => {
+          calls.push([command, ...args].join(" "));
+          const id = args[2]!;
+          if (id === "plannotator-run@plannotator" && companionExit !== 0) return { exitCode: companionExit, timedOut: false, stdout: "" };
+          const current = JSON.parse(readFileSync(settings, "utf8"));
+          delete current.enabledPlugins[id];
+          writeJson(settings, current);
+          return { exitCode: 0, timedOut: false, stdout: "" };
+        },
+      },
+    );
+
+    expect(calls).toContain("/fake/claude plugin uninstall plannotator-run@plannotator --scope user --keep-data --yes");
+    expect(result.removed).toContain("Claude Code plugin plannotator@plannotator");
+    expect(result.errors.filter((line) => line.includes("plannotator-run"))).toEqual([]);
+    if (companionExit === 0) expect(result.removed).toContain("Claude Code plugin plannotator-run@plannotator");
+    else expect(result.warnings.some((line) => line.startsWith("Claude Code plugin plannotator-run@plannotator was not removed (exit 1)"))).toBe(true);
+  });
+
+  test("an install that never had the companion runs no command for it", async () => {
+    const fixture = createFixture();
+    writeJson(join(fixture.homeDir, ".claude", "settings.json"), { enabledPlugins: { "plannotator@plannotator": true } });
+    const calls: string[] = [];
+    await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      { ...fixture.environment, which: (command) => (command === "claude" ? "/fake/claude" : null), runCommand: async (command, args) => (calls.push([command, ...args].join(" ")), { exitCode: 0, timedOut: false, stdout: "" }) },
+    );
+    expect(calls.some((call) => call.includes("plannotator-run"))).toBe(false);
+  });
+
+  test("strips the managed Vibe block, reports it, and keeps CRLF line endings", async () => {
+    const fixture = createFixture();
+    const vibeHooks = join(fixture.homeDir, ".vibe", "hooks.toml");
+    writeText(
+      vibeHooks,
+      [
+        "[[hooks]]",
+        'name = "my-own-hook"',
+        'command = "/usr/local/bin/notify"',
+        "",
+        "# >>> plannotator-managed-vibe-hooks (managed; do not edit) >>>",
+        "[[hooks]]",
+        'name = "plannotator-exit-plan-mode"',
+        "# <<< plannotator-managed-vibe-hooks <<<",
+        "",
+      ].join("\r\n"),
+    );
+
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      fixture.environment,
+    );
+
+    expect(result.errors).toEqual([]);
+    expect(result.removed).toContain(
+      `Plannotator Vibe plan-review hook in ${vibeHooks}`,
+    );
+    expect(readFileSync(vibeHooks, "utf8")).toBe(
+      '[[hooks]]\r\nname = "my-own-hook"\r\ncommand = "/usr/local/bin/notify"\r\n',
+    );
   });
 
   test("removes OpenCode from JSONC while preserving comments and unrelated plugins", async () => {
@@ -1064,6 +1413,7 @@ describe("purge uninstall", () => {
     // and it must not be reported as an unrecognized custom entry.
     writeText(join(fixture.dataDir, "feedback", "repo", "index.jsonl"));
     writeJson(join(fixture.dataDir, "config.json"), { theme: "dark" });
+    writeJson(join(fixture.dataDir, "state.json"), { inboxTour: { version: 2 } });
     writeText(join(fixture.dataDir, "vendor", "sem", "v0.8.0", "sem"));
     const customVendorPath = join(
       fixture.dataDir,
@@ -1085,6 +1435,7 @@ describe("purge uninstall", () => {
     expect(existsSync(join(fixture.dataDir, "history"))).toBe(false);
     expect(existsSync(join(fixture.dataDir, "feedback"))).toBe(false);
     expect(existsSync(join(fixture.dataDir, "config.json"))).toBe(false);
+    expect(existsSync(join(fixture.dataDir, "state.json"))).toBe(false);
     expect(result.preserved).not.toContain(
       `${join(fixture.dataDir, "feedback")} (unrecognized custom entry)`,
     );
@@ -1344,6 +1695,184 @@ describe("purge uninstall", () => {
 });
 
 describe("host and platform integrations", () => {
+  test.each([
+    [".claude", "settings.json", "PermissionRequest", "ExitPlanMode"],
+    [".codex", "hooks.json", "Stop", ""],
+    [".gemini", "settings.json", "BeforeTool", "exit_plan_mode"],
+  ])("cleans customized %s hooks in dry-run and real uninstall", async (directory, file, event, matcher) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const settings = join(fixture.homeDir, directory, file);
+    const custom = { type: "command", command: "my-custom-hook" };
+    writeText(binary);
+    writeJson(settings, { hooks: { [event]: [{ matcher, hooks: [
+      { type: "command", command: "plannotator --browser Safari" }, custom,
+    ] }] } });
+    const before = snapshotTree(fixture.homeDir);
+    const dryRun = await runPlannotatorUninstall(
+      { purge: false, dryRun: true }, fixture.environment,
+    );
+    expect(dryRun.ok).toBe(true);
+    expect(dryRun.planned.join("\n")).toContain(settings);
+    expect(snapshotTree(fixture.homeDir)).toEqual(before);
+
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, fixture.environment,
+    );
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(readJson(settings)).toEqual({ hooks: { [event]: [{ matcher, hooks: [custom] }] } });
+  });
+
+  test("cleans browser overrides on improve-context and Windows executable paths", async () => {
+    const fixture = createFixture({
+      platform: "win32",
+      which: (command) => command === "powershell.exe" ? "C:\\Windows\\powershell.exe" : null,
+    });
+    const binary = join(fixture.homeDir, "AppData", "Local", "plannotator", "plannotator.exe");
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    writeText(binary);
+    writeJson(settings, { theme: "dark", hooks: { PreToolUse: [{
+      matcher: "EnterPlanMode", hooks: [
+        { type: "command", command: `"${binary.replaceAll("/", "\\")}" improve-context --browser "Google Chrome"` },
+        { type: "command", command: "plannotator --browser Safari improve-context" },
+      ],
+    }] } });
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, fixture.environment,
+    );
+    expect(result.ok).toBe(true);
+    expect(readJson(settings)).toEqual({ theme: "dark" });
+    expect(existsSync(binary)).toBe(false);
+  });
+
+  test.each([
+    "plannotator --custom-option",
+    "plannotator --browser Safari && my-custom-hook",
+    "plannotator&&my-custom-hook",
+    "plannotator review",
+  ])("preserves and blocks on unsupported or composite hook %s", async (command) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    writeText(binary);
+    const config = { hooks: { PermissionRequest: [{ matcher: "ExitPlanMode", hooks: [
+      { type: "command", command },
+    ] }] } };
+    writeJson(settings, config);
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, fixture.environment,
+    );
+    expect(result.ok).toBe(false);
+    expect(existsSync(binary)).toBe(true);
+    expect(readJson(settings)).toEqual(config);
+    expect(result.errors.join("\n")).toContain("hooks.PermissionRequest[0].hooks[0].command");
+  });
+
+  test("blocks on a Vibe command outside the managed block without deleting custom hooks", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const settings = join(fixture.homeDir, ".vibe", "hooks.toml");
+    const content = '[[hooks]]\nname = "custom-plan"\ncommand = "plannotator --browser Safari"\n';
+    writeText(binary);
+    writeText(settings, content);
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, fixture.environment,
+    );
+    expect(result.ok).toBe(false);
+    expect(existsSync(binary)).toBe(true);
+    expect(readFileSync(settings, "utf8")).toBe(content);
+    expect(result.errors.join("\n")).toContain(settings);
+    expect(result.errors.join("\n")).toContain("hooks[0].command");
+  });
+
+  test("does not trust a host manager's success while its configuration survives", async () => {
+    const fixture = createFixture({ which: () => "/fake/droid" });
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const settings = join(fixture.homeDir, ".factory", "settings.json");
+    writeText(binary);
+    writeJson(settings, { enabledPlugins: { "plannotator@plannotator": true, "user-plugin": true } });
+    const blocked = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, fixture.environment,
+    );
+    expect(blocked.ok).toBe(false);
+    expect(existsSync(binary)).toBe(true);
+    expect(blocked.errors.join("\n")).toContain('enabledPlugins["plannotator@plannotator"]');
+    expect(blocked.errors.join("\n")).toContain(settings);
+    const retry = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, {
+        ...fixture.environment,
+        runCommand: async () => {
+          writeJson(settings, { enabledPlugins: { "user-plugin": true } });
+          return { exitCode: 0, timedOut: false };
+        },
+      },
+    );
+    expect(retry.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(readJson(settings)).toEqual({ enabledPlugins: { "user-plugin": true } });
+  });
+
+  test("removes browser-customized hooks but preserves unrelated commands", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    const custom = [
+      { type: "command", command: "my-custom-hook" },
+      { type: "command", command: "echo plannotator --browser Safari" },
+      { type: "command", command: "plannotator-helper --browser Safari" },
+    ];
+    writeText(binary);
+    writeJson(settings, { theme: "dark", hooks: { PermissionRequest: [{
+      matcher: "ExitPlanMode", hooks: [
+        { type: "command", command: "plannotator --browser Safari" },
+        { type: "command", command: `"${binary}" --browser "Google Chrome"` },
+        ...custom,
+      ],
+    }] } });
+
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, fixture.environment,
+    );
+
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(readJson(settings)).toEqual({ theme: "dark", hooks: {
+      PermissionRequest: [{ matcher: "ExitPlanMode", hooks: custom }],
+    } });
+  });
+
+  test("blocks binary removal for a surviving recognized command until manual cleanup", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    const hooks = [{ matcher: "custom-tool", hooks: [
+      { type: "command", command: "plannotator --browser Safari" },
+      { type: "command", command: "my-custom-hook" },
+    ] }];
+    writeText(binary);
+    writeJson(settings, { hooks: { PreToolUse: hooks } });
+
+    const blocked = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, fixture.environment,
+    );
+    expect(blocked.ok).toBe(false);
+    expect(existsSync(binary)).toBe(true);
+    expect(readJson(settings)).toEqual({ hooks: { PreToolUse: hooks } });
+    expect(blocked.errors.join("\n")).toContain(settings);
+    expect(blocked.errors.join("\n")).toContain("hooks.PreToolUse[0].hooks[0].command");
+    expect(blocked.errors.join("\n")).toContain("plannotator uninstall");
+
+    writeJson(settings, { hooks: { PreToolUse: [{ matcher: "custom-tool", hooks: [
+      { type: "command", command: "my-custom-hook" },
+    ] }] } });
+    const retry = await runPlannotatorUninstall(
+      { purge: false, dryRun: false }, fixture.environment,
+    );
+    expect(retry.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+  });
+
   test("keeps the binary and reports the exact command when a host is unavailable", async () => {
     const fixture = createFixture();
     const binary = join(
@@ -1373,6 +1902,8 @@ describe("host and platform integrations", () => {
     expect(result.errors[0]).toContain(
       "After it succeeds, rerun `plannotator uninstall`.",
     );
+    expect(result.errors[0]).toContain(join(fixture.homeDir, ".factory", "settings.json"));
+    expect(result.errors[0]).toContain('enabledPlugins["plannotator@plannotator"]');
     expect(existsSync(binary)).toBe(true);
     expect(result.warnings).toContain(
       "Preserved the Plannotator CLI and its Windows PATH entry so you can resolve the errors and retry uninstall.",
@@ -1515,12 +2046,7 @@ describe("host and platform integrations", () => {
         "--keep-data",
         "--yes",
       ],
-      [
-        "plugins",
-        "remove",
-        "plannotator-copilot@plannotator",
-        "--plugin",
-      ],
+      ["plugin", "uninstall", "plannotator-copilot@plannotator"],
       [
         "plugin",
         "uninstall",
@@ -1531,6 +2057,71 @@ describe("host and platform integrations", () => {
       ["remove", "npm:@plannotator/pi-extension"],
       ["--uninstall-extension", "backnotprop.plannotator-webview"],
     ]);
+  });
+
+  test("removes the Oh My Pi extension with omp plugin uninstall; a failure or no omp is a warning with the command, never an error", async () => {
+    const manifest = (home: string) => join(home, ".omp", "plugins", "package.json");
+    const listed = (home: string) => {
+      writeJson(manifest(home), { name: "omp-plugins", private: true, dependencies: { "@plannotator/pi-extension": "^0.29.1" } });
+      writeJson(join(home, ".omp", "plugins", "node_modules", "@plannotator", "pi-extension", "package.json"), { name: "@plannotator/pi-extension", version: "0.29.1" });
+    };
+    // omp plugin uninstall takes it out of OMP's manifest, as OMP does.
+    const removed = createFixture();
+    listed(removed.homeDir);
+    const done = await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      {
+        ...removed.environment,
+        which: (command) => (command === "omp" ? "/fake/omp" : null),
+        runCommand: async (command, args, _env, cwd) => {
+          removed.commandCalls.push({ command, args });
+          if (command === "/fake/omp") expect(cwd).toBe(removed.homeDir);
+          if (command === "/fake/omp") writeJson(manifest(removed.homeDir), { name: "omp-plugins", private: true, dependencies: {} });
+          return { exitCode: 0, timedOut: false, stdout: "" };
+        },
+      },
+    );
+    expect(removed.commandCalls.filter((call) => call.command === "/fake/omp").map((call) => call.args)).toEqual([["plugin", "uninstall", "@plannotator/pi-extension"]]);
+    expect(done.removed).toContain("Oh My Pi extension @plannotator/pi-extension");
+    expect(done.errors.filter((line) => line.includes("Oh My Pi"))).toEqual([]);
+
+    const failing = createFixture();
+    listed(failing.homeDir);
+    const failed = await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      { ...failing.environment, which: (command) => (command === "omp" ? "/fake/omp" : null), runCommand: async () => ({ exitCode: 1, timedOut: false, stdout: "" }) },
+    );
+    expect(failed.warnings).toContain("Oh My Pi extension @plannotator/pi-extension was not removed (exit 1). To remove it, run `omp plugin uninstall @plannotator/pi-extension`.");
+    expect(failed.errors.filter((line) => line.includes("Oh My Pi"))).toEqual([]);
+
+    const noOmp = createFixture();
+    listed(noOmp.homeDir);
+    const skipped = await runPlannotatorUninstall({ purge: false, dryRun: false }, noOmp.environment);
+    expect(skipped.warnings).toContain("Skipped: Oh My Pi extension @plannotator/pi-extension (omp is not on PATH). To remove it, run `omp plugin uninstall @plannotator/pi-extension`.");
+    expect(skipped.errors.filter((line) => line.includes("Oh My Pi"))).toEqual([]);
+
+    // A local build (link:, file:, git) is the person's own: left, said, omp never run.
+    for (const spec of ["link:../plannotator/apps/pi-extension", "file:/work/pi-extension", "git+https://github.com/backnotprop/plannotator.git"]) {
+      const local = createFixture();
+      listed(local.homeDir);
+      writeJson(manifest(local.homeDir), { name: "omp-plugins", private: true, dependencies: { "@plannotator/pi-extension": spec } });
+      const kept = await runPlannotatorUninstall({ purge: false, dryRun: false }, { ...local.environment, which: (command) => (command === "omp" ? "/fake/omp" : null) });
+      expect(local.commandCalls.filter((call) => call.command === "/fake/omp")).toEqual([]);
+      expect(kept.warnings).toContain(`Left as is: Oh My Pi extension @plannotator/pi-extension is a local build (${spec}). To remove it, run \`omp plugin uninstall @plannotator/pi-extension\`.`);
+      expect(kept.errors.filter((line) => line.includes("Oh My Pi"))).toEqual([]);
+    }
+    // So is one `omp plugin link` made: a symlink and a lock entry, nothing in the manifest (oh-my-pi plugins/manager.ts `link`).
+    const linked = createFixture();
+    const checkout = join(linked.homeDir, "work", "plannotator", "apps", "pi-extension");
+    writeJson(join(checkout, "package.json"), { name: "@plannotator/pi-extension", version: "0.29.1" });
+    writeJson(manifest(linked.homeDir), { name: "omp-plugins", private: true, dependencies: {} });
+    writeJson(join(linked.homeDir, ".omp", "plugins", "omp-plugins.lock.json"), { plugins: { "@plannotator/pi-extension": { version: "0.29.1", enabledFeatures: null, enabled: true } }, settings: {} });
+    mkdirSync(join(linked.homeDir, ".omp", "plugins", "node_modules", "@plannotator"), { recursive: true });
+    symlinkSync(checkout, join(linked.homeDir, ".omp", "plugins", "node_modules", "@plannotator", "pi-extension"), "dir");
+    const leftLinked = await runPlannotatorUninstall({ purge: false, dryRun: false }, { ...linked.environment, which: (command) => (command === "omp" ? "/fake/omp" : null) });
+    expect(linked.commandCalls.filter((call) => call.command === "/fake/omp")).toEqual([]);
+    expect(leftLinked.warnings).toContain(`Left as is: Oh My Pi extension @plannotator/pi-extension is a local build (${checkout}). To remove it, run \`omp plugin uninstall @plannotator/pi-extension\`.`);
+    expect(existsSync(join(checkout, "package.json"))).toBe(true);
   });
 
   test("allows Claude to remove its plugin data during purge", async () => {
@@ -1944,5 +2535,1025 @@ describe("host and platform integrations", () => {
       PLANNOTATOR_UNINSTALL_ORIGINAL_PATH:
         `C:\\Before;${dirname(currentExe)};C:\\After;;`,
     });
+  });
+});
+
+describe("the Inbox's agent connections (inbox-agents.ts)", () => {
+  const cursorFile = (fixture: Fixture) => join(fixture.homeDir, ".cursor", "mcp.json");
+  const ours = { command: "/old/bin/plannotator", args: ["inbox", "mcp"] };
+
+  function seed(fixture: Fixture): void {
+    writeJson(cursorFile(fixture), { mcpServers: { mine: { command: "x" }, "plannotator-inbox": ours } });
+    writeJson(join(fixture.dataDir, "inbox", "agents.json"), {
+      v: 1,
+      agents: { cursor: { state: "added", reach: "mcp", path: cursorFile(fixture), command: ["/old/bin/plannotator", "inbox", "mcp"], at: "2026-10-12T00:00:00.000Z" } },
+    });
+  }
+
+  test("--dry-run lists the entry and changes nothing", async () => {
+    const fixture = createFixture();
+    seed(fixture);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(result.planned).toContain(`MCP server plannotator-inbox from Cursor (${join("~", ".cursor", "mcp.json")}, that entry only)`);
+    expect((readJson(cursorFile(fixture)).mcpServers as Record<string, unknown>)["plannotator-inbox"]).toEqual(ours);
+  });
+
+  test("a plain uninstall removes the entry, keeps the person's others, and forgets the record", async () => {
+    const fixture = createFixture();
+    seed(fixture);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.removed).toContain(`MCP server plannotator-inbox from Cursor (${join("~", ".cursor", "mcp.json")}, that entry only)`);
+    expect(readJson(cursorFile(fixture)).mcpServers).toEqual({ mine: { command: "x" } });
+    expect((readJson(join(fixture.dataDir, "inbox", "agents.json")).agents as Record<string, unknown>).cursor).toBeUndefined();
+  });
+
+  test("Plannotator's trusted-sender token in Qwen Code is revoked through qwen before the data goes (also with --purge); --dry-run only lists it", async () => {
+    const fixture = createFixture();
+    const trust = join(fixture.dataDir, "inbox", "qwen-trust.json");
+    writeJson(trust, { v: 1, home: join(fixture.homeDir, ".qwen"), id: "c_0a1b2c3d", token: `qpc_${"ab".repeat(32)}`, created_at: "2026-10-27T00:00:00.000Z" });
+    const describe = "Plannotator's trusted-sender token in Qwen Code (qwen sessions controllers remove c_0a1b2c3d)";
+    const environment = { ...fixture.environment, which: (command: string) => (command === "qwen" ? "/fake/qwen" : null) };
+
+    const dry = await runPlannotatorUninstall({ purge: false, dryRun: true }, environment);
+    expect(dry.planned).toContain(describe);
+    expect(fixture.commandCalls.filter((call) => call.command === "/fake/qwen")).toEqual([]);
+    expect(existsSync(trust)).toBe(true);
+
+    const result = await runPlannotatorUninstall({ purge: true, dryRun: false }, environment);
+    expect(result.removed).toContain(describe);
+    expect(fixture.commandCalls.filter((call) => call.command === "/fake/qwen").map((call) => call.args)).toEqual([["sessions", "controllers", "remove", "c_0a1b2c3d"]]);
+  });
+
+  test("a connected Hermes Agent plugin is left to Hermes and uninstall names the one command that removes it and its switch, without running hermes", async () => {
+    const fixture = createFixture();
+    const hermesConfig = join(fixture.homeDir, ".hermes", "config.yaml");
+    writeText(hermesConfig, "plugins:\n  entries:\n    plannotator:\n      allow_gateway_injection: true\n");
+    writeText(join(fixture.homeDir, ".hermes", "plugins", "plannotator", "plugin.yaml"), "name: plannotator\nhomepage: https://github.com/backnotprop/plannotator/tree/main/apps/hermes-plugin\n");
+    const environment = { ...fixture.environment, which: (command: string) => (command === "hermes" ? "/fake/hermes" : null) };
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+    expect(result.warnings.filter((line) => line.includes("`hermes plugins remove plannotator`"))).toHaveLength(1);
+    expect(fixture.commandCalls.filter((call) => call.command === "/fake/hermes")).toEqual([]);
+    expect(readFileSync(hermesConfig, "utf8")).toContain("allow_gateway_injection: true");
+  });
+
+  test.skipIf(process.getuid?.() === 0)("a grant Qwen will not revoke while the data folder can't be written: the uninstall still removes the binary, and says so", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    writeText(binary);
+    const inbox = join(fixture.dataDir, "inbox");
+    writeJson(join(inbox, "qwen-trust.json"), { v: 1, home: join(fixture.homeDir, ".qwen"), id: "c_0a1b2c3d", token: `qpc_${"ab".repeat(32)}`, created_at: "2026-10-27T00:00:00.000Z" });
+    const environment = {
+      ...fixture.environment,
+      which: (command: string) => (command === "qwen" ? "/fake/qwen" : null),
+      runCommand: async (command: string, args: string[], env?: Record<string, string>) => {
+        fixture.commandCalls.push({ command, args, env });
+        return command === "/fake/qwen" ? { exitCode: 1, timedOut: false, stdout: "", stderr: "Error: could not write" } : { exitCode: 0, timedOut: false, stdout: "" };
+      },
+    };
+    chmodSync(inbox, 0o500);
+    try {
+      const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+      expect(result.warnings.join("\n")).toContain("qwen sessions controllers remove c_0a1b2c3d");
+      expect(existsSync(binary)).toBe(false);
+    } finally {
+      chmodSync(inbox, 0o700);
+    }
+  });
+
+  test("an agent with one entry left (of two a move left) keeps its whole record, so the next uninstall tries again", async () => {
+    const fixture = createFixture();
+    const stray = join(fixture.homeDir, "elsewhere", "mcp.json");
+    writeJson(stray, { mcpServers: { "plannotator-inbox": ours } });
+    // Its own entry cannot go: the key is there twice, which Plannotator never cuts around (on every platform,
+    // unlike a read-only folder, which Windows ignores). The other one can.
+    const twice = `{\n  "mcpServers": {\n    "plannotator-inbox": ${JSON.stringify(ours)},\n    "plannotator-inbox": ${JSON.stringify(ours)}\n  }\n}\n`;
+    writeText(cursorFile(fixture), twice);
+    const record = {
+      state: "added",
+      reach: "mcp",
+      path: cursorFile(fixture),
+      command: ["/old/bin/plannotator", "inbox", "mcp"],
+      strays: [{ path: stray, command: ["/old/bin/plannotator", "inbox", "mcp"] }],
+      at: "2026-10-12T00:00:00.000Z",
+    };
+    writeJson(join(fixture.dataDir, "inbox", "agents.json"), { v: 1, agents: { cursor: record } });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(readJson(stray).mcpServers).toEqual({});
+    expect(readFileSync(cursorFile(fixture), "utf8")).toBe(twice);
+    expect(result.warnings.some((warning) => warning.startsWith("Could not remove MCP server plannotator-inbox from Cursor"))).toBe(true);
+    expect((readJson(join(fixture.dataDir, "inbox", "agents.json")).agents as Record<string, unknown>).cursor).toEqual(record);
+  });
+
+  test("the notes: only the marked section, from a file the record no longer names too", async () => {
+    const fixture = createFixture();
+    const note = [
+      "<!-- plannotator-inbox:start v1 · added by Plannotator. Remove it in the Inbox's Settings or with `plannotator uninstall` -->",
+      "## Plannotator Inbox",
+      "<!-- plannotator-inbox:end -->",
+    ].join("\n");
+    writeText(join(fixture.homeDir, ".codex", "AGENTS.md"), `Mine.\n\n${note}\n`);
+    const dry = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(dry.planned).toContain(`Note for Codex (${join("~", ".codex", "AGENTS.md")}, marked section only; you edited it)`);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.removed).toContain(`Note for Codex (${join("~", ".codex", "AGENTS.md")}, marked section only; you edited it)`);
+    expect(readFileSync(join(fixture.homeDir, ".codex", "AGENTS.md"), "utf8")).toBe("Mine.\n");
+  });
+
+  test("with no record (agents.json lost), an entry that runs this binary is named once and left, never removed, and the binary still goes", async () => {
+    // A real install runs from the path it is uninstalling.
+    const fixture = createFixture();
+    const installed = join(fixture.homeDir, ".local", "bin", "plannotator");
+    writeText(installed);
+    const entry = { command: installed, args: ["inbox", "mcp"] };
+    writeJson(cursorFile(fixture), { mcpServers: { "plannotator-inbox": entry } });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, { ...fixture.environment, execPath: installed });
+    expect(result.ok).toBe(true);
+    expect(result.warnings.filter((warning) => warning.includes("plannotator-inbox"))).toEqual([
+      `Skipped: Cursor's "plannotator-inbox" in ${join("~", ".cursor", "mcp.json")} runs this Plannotator, but no record says Plannotator added it, so it may be yours (to remove it, delete that entry by hand).`,
+    ]);
+    expect(readJson(cursorFile(fixture)).mcpServers).toEqual({ "plannotator-inbox": entry });
+    expect(existsSync(installed)).toBe(false);
+  });
+
+  test("an entry that runs something else now is named and left", async () => {
+    const fixture = createFixture();
+    seed(fixture);
+    writeJson(cursorFile(fixture), { mcpServers: { "plannotator-inbox": { command: "theirs" } } });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.warnings).toContain(`Skipped: Cursor's "plannotator-inbox" now runs something else (changed by hand), so it is yours.`);
+    expect(readJson(cursorFile(fixture)).mcpServers).toEqual({ "plannotator-inbox": { command: "theirs" } });
+  });
+});
+
+describe("hooks that still run Plannotator keep the CLI", () => {
+  test.each([
+    "plannotator\nimprove-context",
+    "plannotator\rimprove-context",
+    "PLANNOTATOR_BROWSER=Safari plannotator",
+    "PLANNOTATOR_BROWSER=\"Google Chrome\" plannotator",
+    "echo preflight && plannotator --browser Safari",
+    "echo preflight;plannotator",
+  ])("preserves composite hook and blocks removal: %s", async (command) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".claude", "settings.json");
+    writeText(binary);
+    const config = { hooks: { PreToolUse: [{ matcher: "EnterPlanMode", hooks: [{ type: "command", command }] }] } };
+    writeJson(file, config);
+    for (const dryRun of [true, false]) {
+      const result = await runPlannotatorUninstall({ purge: false, dryRun }, fixture.environment);
+      expect(result.ok).toBe(false);
+      expect(existsSync(binary)).toBe(true);
+      expect(readJson(file)).toEqual(config);
+      expect(result.errors.join("\n")).toContain(file);
+      expect(result.errors.join("\n")).toContain("hooks.PreToolUse[0].hooks[0].command");
+      expect(result.planned).not.toContain(binary);
+    }
+  });
+
+  test.each([
+    "echo plannotator",
+    "echo 'preflight && plannotator'",
+    'echo "preflight; plannotator"',
+    "echo preflight # plannotator; plannotator",
+  ])("does not claim a command that only mentions Plannotator: %s", async (command) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".claude", "settings.json");
+    writeText(binary);
+    const config = { hooks: { PermissionRequest: [{ matcher: "ExitPlanMode", hooks: [{ type: "command", command }] }] } };
+    writeJson(file, config);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(readJson(file)).toEqual(config);
+  });
+
+  test.each(["plannotator review", "plannotator --custom-option"])("dry-run reports preserved hook blocker: %s", async (command) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".gemini", "settings.json");
+    writeText(binary);
+    writeJson(file, { hooks: { BeforeTool: [{ matcher: "exit_plan_mode", hooks: [
+      { type: "command", command: "plannotator --browser Safari" },
+      { type: "command", command },
+    ] }] } });
+    const before = snapshotTree(fixture.homeDir);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(result.errors.join("\n")).toContain(file);
+    expect(result.errors.join("\n")).toContain("hooks.BeforeTool[0].hooks[1].command");
+    expect(result.planned).not.toContain(binary);
+    expect(snapshotTree(fixture.homeDir)).toEqual(before);
+  });
+
+  test("dry-run reports original entry indices after other matcher entries are removed", async () => {
+    const fixture = createFixture();
+    const file = join(fixture.homeDir, ".claude", "settings.json");
+    const config = { hooks: { PreToolUse: [
+      { matcher: "EnterPlanMode", hooks: [{ type: "command", command: "plannotator improve-context" }] },
+      { matcher: "Bash", hooks: [{ type: "command", command: "plannotator review" }] },
+    ] } };
+    writeJson(file, config);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(result.errors.join("\n")).toContain("hooks.PreToolUse[1].hooks[0].command");
+    expect(readJson(file)).toEqual(config);
+  });
+
+  test("Vibe dry-run reports original index of a surviving hook beside the managed block", async () => {
+    const fixture = createFixture();
+    const file = join(fixture.homeDir, ".vibe", "hooks.toml");
+    const content = '# >>> plannotator-managed-vibe-hooks\n[[hooks]]\ncommand = "plannotator"\n# <<< plannotator-managed-vibe-hooks\n[[hooks]]\ncommand = "plannotator review"\n';
+    writeText(file, content);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(result.errors.join("\n")).toContain("hooks[1].command");
+    expect(readFileSync(file, "utf8")).toBe(content);
+  });
+
+  test("two surviving hooks in one file are one error naming both", async () => {
+    const fixture = createFixture();
+    const file = join(fixture.homeDir, ".claude", "settings.json");
+    writeJson(file, { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [
+      { type: "command", command: "plannotator review" },
+      { type: "command", command: "plannotator annotate" },
+    ] }] } });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    const about = result.errors.filter((error) => error.includes(file));
+    expect(about).toHaveLength(1);
+    expect(about[0]).toContain("hooks.PreToolUse[0].hooks[0].command, hooks.PreToolUse[0].hooks[1].command");
+  });
+
+  // install.sh writes the Codex hook as `"command": "${PLANNOTATOR_BIN}"`: unquoted, spaces and all.
+  test("an unquoted install path with spaces is still Plannotator's own hook", async () => {
+    const fixture = createFixture();
+    const homeDir = join(fixture.root, "my home");
+    const binary = join(homeDir, ".local", "bin", "plannotator");
+    const file = join(homeDir, ".codex", "hooks.json");
+    writeText(binary);
+    writeJson(file, { hooks: { Stop: [{ hooks: [{ type: "command", command: binary }] }] } });
+    const environment = { ...fixture.environment, homeDir };
+
+    const dry = await runPlannotatorUninstall({ purge: false, dryRun: true }, environment);
+    expect(dry.ok).toBe(true);
+    expect(dry.planned).toContain(`managed Codex Stop hook in ${file}`);
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+    expect(result.ok).toBe(true);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(binary)).toBe(false);
+  });
+
+  // One run names every blocker, so fixing one never uncovers the next.
+  test("a real run names a surviving hook beside another blocker, in the same run", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const cursor = join(fixture.homeDir, ".cursor", "mcp.json");
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    writeText(binary);
+    writeText(cursor, "{broken");
+    writeJson(settings, { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "plannotator annotate-last" }] }] } });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(existsSync(binary)).toBe(true);
+    expect(result.errors).toEqual([
+      `Could not read Cursor's ${cursor}: it is not plain JSON. Plannotator did not change it. To continue, fix that (or put back a working copy of the file), then run \`plannotator uninstall\` again.`,
+      `Claude Code's ${settings} still runs Plannotator at hooks.PreToolUse[0].hooks[0].command. Plannotator removes only the hooks it installs exactly as it wrote them, so it did not change this one. To continue, remove only that hook (keep the rest of the file), then run \`plannotator uninstall\` again.`,
+    ]);
+  });
+
+  // The failed write is the error; the check after it does not also call that hook one Plannotator did not install.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a settings.json uninstall could not rewrite is one error, not also a surviving-hook one", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    writeText(binary);
+    writeJson(settings, { hooks: { PermissionRequest: [{ matcher: "ExitPlanMode", hooks: [{ type: "command", command: "plannotator" }] }] } });
+    chmodSync(settings, 0o444);
+    try {
+      const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+      expect(result.ok).toBe(false);
+      expect(existsSync(binary)).toBe(true);
+      const about = result.errors.filter((error) => error.includes(settings));
+      expect(about).toHaveLength(1);
+      expect(about[0]).toStartWith(`Could not update ${settings}:`);
+    } finally { chmodSync(settings, 0o644); }
+  });
+});
+
+describe("host plugin managers", () => {
+  // Copilot CLI 1.0.68 refuses `copilot plugins remove … --plugin`.
+  test("without copilot on PATH, the command to run is one Copilot CLI accepts", async () => {
+    const fixture = createFixture();
+    writeJson(join(fixture.homeDir, ".copilot", "settings.json"), { enabledPlugins: { "plannotator-copilot@plannotator": true } });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("run `copilot plugin uninstall plannotator-copilot@plannotator`");
+  });
+
+  test("rejects a successful host cleanup whose formerly detected config is now malformed", async () => {
+    const fixture = createFixture({ which: () => "/fake/droid" });
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".factory", "settings.json");
+    writeText(binary);
+    writeJson(file, { enabledPlugins: { "plannotator@plannotator": true } });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, {
+      ...fixture.environment,
+      runCommand: async () => {
+        writeText(file, "{broken");
+        return { exitCode: 0, timedOut: false };
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(existsSync(binary)).toBe(true);
+    expect(result.errors).toEqual([
+      `Could not read Droid's ${file}: it is not valid JSON. Plannotator did not change it. To continue, fix that (or put back a working copy of the file), then run \`plannotator uninstall\` again.`,
+    ]);
+    expect(readFileSync(file, "utf8")).toBe("{broken");
+  });
+
+  test("accepts VS Code removal when registration is gone but directory remains", async () => {
+    const fixture = createFixture({ which: (name) => name === "code" ? "/fake/code" : null });
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const directory = join(fixture.homeDir, ".vscode", "extensions", "backnotprop.plannotator-webview-0.1.0");
+    const registry = join(fixture.homeDir, ".vscode", "extensions", "extensions.json");
+    writeText(binary);
+    writeText(join(directory, "package.json"));
+    writeJson(registry, [{ identifier: { id: "backnotprop.plannotator-webview" }, version: "0.1.0" }]);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, {
+      ...fixture.environment,
+      runCommand: async () => {
+        writeJson(registry, []);
+        return { exitCode: 0, timedOut: false };
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(existsSync(directory)).toBe(true);
+    const remainingRegistry: unknown = JSON.parse(readFileSync(registry, "utf8"));
+    expect(remainingRegistry).toEqual([]);
+  });
+
+  test.each(["registry", "obsolete"])("does not invoke VS Code for unregistered leftovers: %s", async (kind) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const parent = join(fixture.homeDir, ".vscode", "extensions");
+    const name = "backnotprop.plannotator-webview-0.1.0";
+    writeText(binary);
+    writeText(join(parent, name, "package.json"));
+    if (kind === "registry") writeJson(join(parent, "extensions.json"), []);
+    else writeJson(join(parent, ".obsolete"), { [name]: true });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(true);
+    expect(fixture.commandCalls).toEqual([]);
+    expect(existsSync(binary)).toBe(false);
+    expect(existsSync(join(parent, name))).toBe(true);
+  });
+
+  test("dry-run reports missing Droid CLI with exact recovery entries", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".factory", "settings.json");
+    writeText(binary); writeJson(file, { enabledPlugins: { "plannotator@plannotator": true } });
+    const before = snapshotTree(fixture.homeDir);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(result.errors.join("\n")).toContain("restore droid on PATH");
+    expect(result.errors.join("\n")).toContain(file);
+    expect(result.errors.join("\n")).toContain('enabledPlugins["plannotator@plannotator"]');
+    expect(result.planned).not.toContain(binary);
+    expect(snapshotTree(fixture.homeDir)).toEqual(before);
+  });
+
+  // `--scope user` removes only the user's install; a project's stays in installed_plugins.json.
+  test.each([
+    { host: "claude", dir: ".claude" },
+    { host: "droid", dir: ".factory" },
+  ])("$host: a project-scope install that survives the user-scope uninstall is named, and the CLI still goes", async ({ host, dir }) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const record = join(fixture.homeDir, dir, "plugins", "installed_plugins.json");
+    const project = { scope: "project", projectPath: "/work/app", installPath: "/cache/plannotator" };
+    writeText(binary);
+    writeJson(record, { version: 2, plugins: { "plannotator@plannotator": [{ scope: "user", installPath: "/cache/plannotator" }, project] } });
+    const environment = {
+      ...fixture.environment,
+      which: (command: string) => (command === host ? `/fake/${host}` : null),
+      runCommand: async (command: string, args: string[]) => {
+        fixture.commandCalls.push({ command, args });
+        // As the host does: only the user-scope entry goes.
+        writeJson(record, { version: 2, plugins: { "plannotator@plannotator": [project] } });
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(fixture.commandCalls).toHaveLength(1);
+    const named = result.warnings.filter((warning) => warning.includes("project scope"));
+    expect(named).toHaveLength(1);
+    expect(named[0]).toContain(`\`${host} plugin uninstall plannotator@plannotator --scope project\` in /work/app`);
+
+    // A retry with only the project's install left never asks the host to remove a user install that is gone.
+    writeText(binary);
+    const retry = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+    expect(retry.ok).toBe(true);
+    expect(fixture.commandCalls).toHaveLength(1);
+    expect(existsSync(binary)).toBe(false);
+  });
+
+  // Claude Code installs (or rescopes) the plugin for the user from that key at its next start, so it keeps the CLI.
+  test("a user enabledPlugins key the host refuses to uninstall keeps the CLI, and names the key to remove by hand", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    writeText(binary);
+    writeJson(settings, { enabledPlugins: { "plannotator@plannotator": true } });
+    writeJson(join(fixture.homeDir, ".claude", "plugins", "installed_plugins.json"), {
+      version: 2,
+      plugins: { "plannotator@plannotator": [{ scope: "project", projectPath: "/work/app", installPath: "/cache/plannotator" }] },
+    });
+    const environment = {
+      ...fixture.environment,
+      which: (command: string) => (command === "claude" ? "/fake/claude" : null),
+      runCommand: async (command: string, args: string[]) => {
+        fixture.commandCalls.push({ command, args });
+        return { exitCode: 1, timedOut: false };
+      },
+    };
+    const blocked = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+    expect(blocked.ok).toBe(false);
+    expect(fixture.commandCalls).toHaveLength(1);
+    expect(existsSync(binary)).toBe(true);
+    expect(blocked.errors.join("\n")).toContain(`remove only these Plannotator entries by hand: ${settings}, enabledPlugins["plannotator@plannotator"]`);
+
+    writeJson(settings, { enabledPlugins: {} });
+    const retry = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+    expect(retry.ok).toBe(true);
+    expect(fixture.commandCalls).toHaveLength(1);
+    expect(existsSync(binary)).toBe(false);
+  });
+
+  test("a user-scope entry still there after the host reported success keeps the CLI, and says what to remove", async () => {
+    const fixture = createFixture({ which: (command) => (command === "claude" ? "/fake/claude" : null) });
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const record = join(fixture.homeDir, ".claude", "plugins", "installed_plugins.json");
+    writeText(binary);
+    writeJson(record, { version: 2, plugins: { "plannotator@plannotator": [{ scope: "user", installPath: "/cache/plannotator" }] } });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(existsSync(binary)).toBe(true);
+    expect(result.errors.join("\n")).toContain(`${record}, plugins["plannotator@plannotator"][0]`);
+  });
+});
+
+describe("plannotator-inbox entries no record says Plannotator added", () => {
+  test.each([true, false])("one that runs the installed CLI is named with how to remove it, and never keeps the CLI, dryRun=%s", async (dryRun) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".cursor", "mcp.json");
+    const entry = { command: binary, args: ["inbox", "mcp"] };
+    const config = { mcpServers: { "plannotator-inbox": entry, mine: { command: "user-server" } } };
+    writeText(binary);
+    writeJson(file, config);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun }, fixture.environment);
+    expect(result.ok).toBe(true);
+    expect(result.warnings.filter((warning) => warning.includes("plannotator-inbox"))).toEqual([
+      `Skipped: Cursor's "plannotator-inbox" in ${join("~", ".cursor", "mcp.json")} runs Plannotator and will fail to start once it is gone, but uninstall could not tell that Plannotator added it, so it is left (to remove it, delete that entry by hand).`,
+    ]);
+    expect(existsSync(binary)).toBe(dryRun);
+    expect(readJson(file)).toEqual(config);
+  });
+
+  test.each([false, true])("Claude Code's in ~/.claude.json points to `claude mcp remove`, config override=%s", async (override) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const directory = override ? join(fixture.root, "claude-custom") : fixture.homeDir;
+    const file = join(directory, ".claude.json");
+    const config = { mcpServers: { "plannotator-inbox": { command: binary, args: ["inbox", "mcp"] } }, projects: { mine: {} } };
+    writeText(binary); writeJson(file, config);
+    const environment = { ...fixture.environment, env: override ? { CLAUDE_CONFIG_DIR: directory } : {} };
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    const named = result.warnings.filter((warning) => warning.includes("plannotator-inbox"));
+    expect(named).toHaveLength(1);
+    expect(named[0]).toContain("Claude Code's");
+    expect(named[0]).toContain("run `claude mcp remove plannotator-inbox -s user`");
+    expect(readJson(file)).toEqual(config);
+  });
+
+  test("source-run uninstall does not claim a user-owned Bun MCP entry", async () => {
+    const fixture = createFixture({ execPath: process.execPath });
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".cursor", "mcp.json");
+    const config = { mcpServers: { "plannotator-inbox": { command: process.execPath, args: ["unrelated-server.ts"] } } };
+    writeText(binary); writeJson(file, config);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(true); expect(existsSync(binary)).toBe(false);
+    expect(result.warnings.filter((warning) => warning.includes("plannotator-inbox"))).toEqual([]);
+    expect(readJson(file)).toEqual(config);
+  });
+
+  // Cursor writes strict JSON, but a person may add a comment or leave a trailing comma; this check only reads.
+  test.each([false, true])("a Cursor mcp.json with a comment and a trailing comma never keeps the CLI, with the entry=%s", async (withEntry) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".cursor", "mcp.json");
+    const entry = withEntry ? `\n    "plannotator-inbox": { "command": ${JSON.stringify(binary)}, "args": ["inbox", "mcp"] },` : "";
+    const content = `{\n  // mine\n  "mcpServers": {${entry}\n    "mine": { "command": "user-server" },\n  },\n}\n`;
+    writeText(binary);
+    writeText(file, content);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.errors).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(result.warnings.filter((warning) => warning.includes("plannotator-inbox"))).toEqual(withEntry ? [
+      `Skipped: Cursor's "plannotator-inbox" in ${join("~", ".cursor", "mcp.json")} runs Plannotator and will fail to start once it is gone, but uninstall could not tell that Plannotator added it, so it is left (to remove it, delete that entry by hand).`,
+    ] : []);
+    expect(readFileSync(file, "utf8")).toBe(content);
+  });
+});
+
+describe("configs uninstall cannot read keep the CLI", () => {
+  test("a malformed Claude Code settings.json is reported once, with what to do", async () => {
+    const fixture = createFixture({ which: () => "/fake/claude" });
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".claude", "settings.json");
+    writeText(binary);
+    writeText(file, '{ "enabledPlugins": ');
+    for (const dryRun of [true, false]) {
+      const result = await runPlannotatorUninstall({ purge: false, dryRun }, fixture.environment);
+      expect(result.ok).toBe(false);
+      expect(result.errors.filter((error) => error.includes(file))).toEqual([
+        `Could not read Claude Code's ${file}: it is not valid JSON. Plannotator did not change it. To continue, fix that (or put back a working copy of the file), then run \`plannotator uninstall\` again.`,
+      ]);
+      expect(fixture.commandCalls).toEqual([]);
+      expect(existsSync(binary)).toBe(true);
+      expect(readFileSync(file, "utf8")).toBe('{ "enabledPlugins": ');
+    }
+  });
+
+  test("an agent's MCP config that cannot be read is named with its tool, and a fixed one lets the CLI go", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".cursor", "mcp.json");
+    writeText(binary);
+    writeText(file, "{ mcpServers: {} }");
+    const blocked = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(blocked.ok).toBe(false);
+    expect(existsSync(binary)).toBe(true);
+    expect(blocked.errors).toEqual([
+      `Could not read Cursor's ${file}: it is not plain JSON. Plannotator did not change it. To continue, fix that (or put back a working copy of the file), then run \`plannotator uninstall\` again.`,
+    ]);
+    writeJson(file, { mcpServers: {} });
+    const retry = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(retry.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+  });
+
+  // The Inbox reads at most 32 MiB of it; uninstall searches it first, then parses one that has the name, so its size never blocks.
+  test("~/.claude.json over the Inbox's size cap is still checked, and never keeps the CLI for its size", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".claude.json");
+    writeText(binary);
+    const history = "x".repeat(33 * 1024 * 1024);
+    writeText(file, JSON.stringify({ projects: { "/work": { history } } }));
+    const none = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(none.ok).toBe(true);
+    expect(none.errors).toEqual([]);
+
+    writeText(file, JSON.stringify({ mcpServers: { "plannotator-inbox": { command: binary, args: ["inbox", "mcp"] } }, projects: { "/work": { history } } }));
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(result.warnings.filter((warning) => warning.includes("plannotator-inbox"))).toHaveLength(1);
+    expect(result.warnings.join("\n")).toContain("run `claude mcp remove plannotator-inbox -s user`");
+  });
+
+  test("another agent's file over the Inbox's 1 MiB cap is read and checked like any other", async () => {
+    const fixture = createFixture();
+    const file = join(fixture.homeDir, ".cursor", "mcp.json");
+    writeText(file, JSON.stringify({ mcpServers: { "plannotator-inbox": { command: "plannotator", args: ["inbox", "mcp"] } }, pad: "x".repeat(1024 * 1024) }));
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(result.ok).toBe(true);
+    expect(result.warnings.filter((warning) => warning.includes("plannotator-inbox"))).toEqual([
+      `Skipped: Cursor's "plannotator-inbox" in ${join("~", ".cursor", "mcp.json")} runs Plannotator and will fail to start once it is gone, but uninstall could not tell that Plannotator added it, so it is left (to remove it, delete that entry by hand).`,
+    ]);
+  });
+
+  // Over 1 MiB, the raw bytes are searched first: a file without the name is never decoded or parsed.
+  test("a big agent file without \"plannotator-inbox\" is not parsed, so it never keeps the CLI", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    writeText(binary);
+    const claude = join(fixture.homeDir, ".claude.json");
+    const cursor = join(fixture.homeDir, ".cursor", "mcp.json");
+    mkdirSync(dirname(cursor), { recursive: true });
+    writeFileSync(claude, Buffer.alloc(2 * 1024 * 1024, 0xff));
+    writeFileSync(cursor, `{ "pad": "${"x".repeat(2 * 1024 * 1024)}", broken`);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.errors).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+  });
+
+  // The search reads a chunk at a time; a name split across two chunks is still found.
+  test("a big file whose entry straddles the search's 1 MiB chunks is still named", async () => {
+    const fixture = createFixture();
+    const file = join(fixture.homeDir, ".cursor", "mcp.json");
+    const head = '{"pad":"';
+    const middle = '","mcpServers":{"';
+    const pad = "x".repeat(1024 * 1024 + 8 - head.length - middle.length);
+    writeText(file, `${head}${pad}${middle}plannotator-inbox":{"command":"plannotator","args":["inbox","mcp"]}}}`);
+    expect(readFileSync(file, "utf8").indexOf("plannotator-inbox")).toBe(1024 * 1024 + 8);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(result.ok).toBe(true);
+    expect(result.warnings.filter((warning) => warning.includes("plannotator-inbox"))).toHaveLength(1);
+  });
+
+  test("an agent file over 64 MiB that has \"plannotator-inbox\" is not read, is named, and never keeps the CLI", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".claude.json");
+    writeText(binary);
+    writeText(file, '{"mcpServers":{"plannotator-inbox":{"command":"plannotator","args":["inbox","mcp"]}}}');
+    truncateSync(file, 65 * 1024 * 1024);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.errors).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(existsSync(binary)).toBe(false);
+    expect(result.warnings.filter((warning) => warning.includes("plannotator-inbox"))).toEqual([
+      `Skipped: Claude Code's ${join("~", ".claude.json")} has the text "plannotator-inbox" but is larger than 64 MiB, so uninstall did not read it. If it has a "plannotator-inbox" entry that runs Plannotator, that entry will fail to start once Plannotator is gone (to remove it, run \`claude mcp remove plannotator-inbox -s user\`).`,
+    ]);
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
+    ["Codex", [".codex", "config.toml"], "[features]\nhooks = true\n"],
+    ["Codex", [".codex", "hooks.json"], "{}"],
+    ["OpenCode", [".config", "opencode", "opencode.json"], "{}"],
+    ["Gemini CLI", [".gemini", "settings.json"], "{}"],
+  ] as const)("%s's %j it cannot read names the file, the tool and what to do", async (owner, parts, content) => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ...parts);
+    writeText(binary);
+    writeText(file, content);
+    chmodSync(file, 0o000);
+    try {
+      for (const dryRun of [true, false]) {
+        const result = await runPlannotatorUninstall({ purge: false, dryRun }, fixture.environment);
+        expect(result.ok).toBe(false);
+        expect(existsSync(binary)).toBe(true);
+        expect(result.errors).toEqual([
+          `Could not read ${owner}'s ${file}: permission denied. Plannotator did not change it. To continue, fix that (or put back a working copy of the file), then run \`plannotator uninstall\` again.`,
+        ]);
+      }
+    } finally { chmodSync(file, 0o644); }
+  });
+
+  test("a real run leaves a Vibe hooks.toml it cannot parse exactly as it was, managed block included", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const file = join(fixture.homeDir, ".vibe", "hooks.toml");
+    const content = '[[hooks]]\nname = "mine"\ncommand = "unterminated\n# >>> plannotator-managed-vibe-hooks\n[[hooks]]\ncommand = "plannotator"\n# <<< plannotator-managed-vibe-hooks\n';
+    writeText(binary);
+    writeText(file, content);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe(content);
+    expect(result.removed.some((item) => item.includes(file))).toBe(false);
+    expect(result.errors.filter((error) => error.includes(file))).toHaveLength(1);
+    expect(existsSync(binary)).toBe(true);
+  });
+
+  test("a Vibe hooks.toml that is not valid TOML says what is wrong", async () => {
+    const fixture = createFixture();
+    const file = join(fixture.homeDir, ".vibe", "hooks.toml");
+    const content = '[[hooks]]\nname = "mine"\ncommand = "unterminated\n';
+    writeText(file, content);
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+    expect(result.ok).toBe(false);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toStartWith(`Could not read Mistral Vibe's ${file}: it is not valid TOML (Unterminated string`);
+    expect(result.errors[0]).toContain("Plannotator did not change it. To continue, fix that");
+    expect(readFileSync(file, "utf8")).toBe(content);
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("inaccessible hook target blocks removal instead of appearing missing", async () => {
+    const fixture = createFixture();
+    const binary = join(fixture.homeDir, ".local", "bin", "plannotator");
+    const targetDirectory = join(fixture.root, "inaccessible");
+    const target = join(targetDirectory, "hooks.toml");
+    const file = join(fixture.homeDir, ".vibe", "hooks.toml");
+    writeText(binary); writeText(target, '[[hooks]]\ncommand = "plannotator"\n');
+    mkdirSync(dirname(file), { recursive: true }); symlinkSync(target, file);
+    chmodSync(targetDirectory, 0o000);
+    try {
+      expect(existsSync(file)).toBe(false);
+      for (const dryRun of [true, false]) {
+        const result = await runPlannotatorUninstall({ purge: false, dryRun }, fixture.environment);
+        expect(result.ok).toBe(false);
+        expect(existsSync(binary)).toBe(true);
+        expect(result.errors).toEqual([
+          `Could not read Mistral Vibe's ${file}: permission denied. Plannotator did not change it. To continue, fix that (or put back a working copy of the file), then run \`plannotator uninstall\` again.`,
+        ]);
+        expect(result.planned).not.toContain(binary);
+      }
+    } finally { chmodSync(targetDirectory, 0o755); }
+  });
+});
+
+describe("Qwen Code", () => {
+  function writeQwenInstall(qwenDir: string): void {
+    writeJson(join(qwenDir, "extensions", "plannotator", "qwen-extension.json"), { name: "plannotator", version: "1.0.0" });
+    for (const skill of ["plannotator-review", "plannotator-annotate", "plannotator-last"]) {
+      writeText(join(qwenDir, "skills", skill, "SKILL.md"));
+    }
+    writeText(join(qwenDir, "skills", "my-own-skill", "SKILL.md"));
+  }
+
+  /** qwen on PATH; like the real `qwen extensions uninstall`, it removes the extension's folder. */
+  function withQwen(fixture: Fixture, qwenDir: string): UninstallEnvironment {
+    return {
+      ...fixture.environment,
+      which: (command) => (command === "qwen" ? "/fake/qwen" : null),
+      runCommand: async (command, args, env) => {
+        fixture.commandCalls.push({ command, args, env });
+        if (command === "/fake/qwen") rmSync(join(qwenDir, "extensions", "plannotator"), { recursive: true, force: true });
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+  }
+
+  test("removes the extension with qwen and the installed skills, and keeps the person's own skill", async () => {
+    const fixture = createFixture();
+    const qwenDir = join(fixture.homeDir, ".qwen");
+    writeQwenInstall(qwenDir);
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, withQwen(fixture, qwenDir));
+
+    expect(fixture.commandCalls.map((call) => [call.command, ...call.args])).toEqual([
+      ["/fake/qwen", "extensions", "uninstall", "plannotator"],
+    ]);
+    expect(result.removed).toContain("Qwen Code extension plannotator");
+    for (const skill of ["plannotator-review", "plannotator-annotate", "plannotator-last"]) {
+      expect(existsSync(join(qwenDir, "skills", skill))).toBe(false);
+    }
+    expect(existsSync(join(qwenDir, "skills", "my-own-skill", "SKILL.md"))).toBe(true);
+  });
+
+  test("removes the extension source the installers keep in the data folder", async () => {
+    const fixture = createFixture();
+    writeQwenInstall(join(fixture.homeDir, ".qwen"));
+    writeJson(join(fixture.dataDir, "qwen-code", "extension", "qwen-extension.json"), { name: "plannotator", version: "1.0.0" });
+    writeText(join(fixture.dataDir, "config.json"));
+
+    await runPlannotatorUninstall({ purge: false, dryRun: false }, withQwen(fixture, join(fixture.homeDir, ".qwen")));
+
+    expect(existsSync(join(fixture.dataDir, "qwen-code"))).toBe(false);
+    expect(existsSync(join(fixture.dataDir, "config.json"))).toBe(true);
+  });
+
+  test("QWEN_HOME with a leading ~ is the Qwen folder", async () => {
+    const fixture = createFixture();
+    const qwenDir = join(fixture.homeDir, "qwen-home");
+    writeQwenInstall(qwenDir);
+
+    await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      { ...withQwen(fixture, qwenDir), env: { QWEN_HOME: "~/qwen-home" } },
+    );
+
+    expect(fixture.commandCalls.map((call) => call.args)).toEqual([["extensions", "uninstall", "plannotator"]]);
+    expect(existsSync(join(qwenDir, "skills", "plannotator-last"))).toBe(false);
+  });
+
+  test("without the qwen command, the extension is reported with the command to run", async () => {
+    const fixture = createFixture();
+    writeQwenInstall(join(fixture.homeDir, ".qwen"));
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+
+    expect(fixture.commandCalls).toEqual([]);
+    expect(result.ok).toBe(false);
+    expect(result.errors.join("\n")).toContain("run `qwen extensions uninstall plannotator`");
+  });
+
+  test("no extension installed: qwen is never run", async () => {
+    const fixture = createFixture();
+    mkdirSync(join(fixture.homeDir, ".qwen"), { recursive: true });
+
+    await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      { ...fixture.environment, which: (command) => `/fake/${command}` },
+    );
+
+    expect(fixture.commandCalls.filter((call) => call.command === "/fake/qwen")).toEqual([]);
+  });
+});
+
+describe("ZCode", () => {
+  const binaryPath = (homeDir: string) => join(homeDir, ".local", "bin", "plannotator");
+
+  function writeZcodeInstall(homeDir: string, dataDir: string): string {
+    const configPath = join(homeDir, ".zcode", "cli", "config.json");
+    const binary = binaryPath(homeDir);
+    writeText(binary);
+    writeJson(configPath, {
+      theme: "dark",
+      hooks: {
+        enabled: true,
+        events: {
+          Stop: [
+            { hooks: [{ type: "command", command: "/usr/bin/other-hook" }] },
+            { hooks: [{ type: "process", command: binary, args: ["--origin", "zcode", "zcode-stop-cache"], timeoutMs: 5000 }] },
+          ],
+          PreToolUse: [
+            { matcher: "EnterPlanMode", hooks: [{ type: "process", command: binary, args: ["--origin", "zcode", "improve-context"], timeoutMs: 5000 }] },
+            { matcher: "Bash", hooks: [{ type: "command", command: "/usr/bin/other-hook" }] },
+          ],
+          PermissionRequest: [
+            { matcher: "ExitPlanMode", hooks: [{ type: "process", command: binary, args: ["--origin", "zcode"], timeoutMs: 345600000 }] },
+          ],
+          SessionStart: [
+            { matcher: "compact", hooks: [{ type: "process", command: binary, args: ["--origin", "zcode", "zcode-session-start"], timeoutMs: 5000 }] },
+          ],
+        },
+      },
+      mcp: {
+        servers: {
+          other: { command: "/usr/bin/other", args: [] },
+          "plannotator-inbox": { type: "stdio", command: binary, args: ["inbox", "mcp"], enabled: true },
+        },
+      },
+    });
+    writeText(join(homeDir, ".zcode", "commands", "plannotator-review.md"), "<!-- plannotator-managed -->\nreview");
+    writeText(join(homeDir, ".zcode", "commands", "plannotator-annotate.md"), "my own command");
+    writeText(join(dataDir, "zcode-plugin", ".zcode-plugin", "plugin.json"), "{}");
+    return configPath;
+  }
+
+  test("removes only Plannotator's hooks, MCP server, marked commands and plugin source", async () => {
+    const fixture = createFixture();
+    const configPath = writeZcodeInstall(fixture.homeDir, fixture.dataDir);
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+
+    expect(result.ok).toBe(true);
+    expect(readJson(configPath)).toEqual({
+      theme: "dark",
+      hooks: {
+        enabled: true,
+        events: {
+          Stop: [{ hooks: [{ type: "command", command: "/usr/bin/other-hook" }] }],
+          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "/usr/bin/other-hook" }] }],
+        },
+      },
+      mcp: { servers: { other: { command: "/usr/bin/other", args: [] } } },
+    });
+    expect(existsSync(join(fixture.homeDir, ".zcode", "commands", "plannotator-review.md"))).toBe(false);
+    expect(existsSync(join(fixture.homeDir, ".zcode", "commands", "plannotator-annotate.md"))).toBe(true);
+    expect(existsSync(join(fixture.dataDir, "zcode-plugin"))).toBe(false);
+    expect(existsSync(binaryPath(fixture.homeDir))).toBe(false);
+  });
+
+  test("ZCODE_HOME names the ZCode folder", async () => {
+    const fixture = createFixture();
+    const zcodeDir = join(fixture.homeDir, "zcode-home");
+    const configPath = join(zcodeDir, "cli", "config.json");
+    const binary = binaryPath(fixture.homeDir);
+    writeText(binary);
+    writeJson(configPath, {
+      hooks: {
+        enabled: true,
+        events: {
+          Stop: [{ hooks: [{ type: "process", command: binary, args: ["--origin", "zcode", "zcode-stop-cache"], timeoutMs: 5000 }] }],
+        },
+      },
+    });
+
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      { ...fixture.environment, env: { ZCODE_HOME: zcodeDir } },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(readJson(configPath)).toEqual({ hooks: { enabled: true } });
+    expect(existsSync(binary)).toBe(false);
+  });
+
+  test("a Plannotator hook the person wrote with other args stays", async () => {
+    const fixture = createFixture();
+    const configPath = join(fixture.homeDir, ".zcode", "cli", "config.json");
+    const binary = binaryPath(fixture.homeDir);
+    writeText(binary);
+    const theirs = { type: "process", command: binary, args: ["--origin=zcode", "zcode-stop-cache"], timeoutMs: 9000 };
+    writeJson(configPath, { hooks: { events: { Stop: [{ hooks: [theirs] }] } } });
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+
+    expect(result.ok).toBe(true);
+    expect(readJson(configPath)).toEqual({ hooks: { events: { Stop: [{ hooks: [theirs] }] } } });
+  });
+
+  test("a plannotator-inbox MCP server the person wrote with other args stays", async () => {
+    const fixture = createFixture();
+    const configPath = join(fixture.homeDir, ".zcode", "cli", "config.json");
+    const binary = binaryPath(fixture.homeDir);
+    writeText(binary);
+    const theirs = { type: "stdio", command: binary, args: ["inbox", "mcp", "--t3"], enabled: true };
+    writeJson(configPath, { mcp: { servers: { "plannotator-inbox": theirs } } });
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+
+    expect(result.ok).toBe(true);
+    expect(readJson(configPath)).toEqual({ mcp: { servers: { "plannotator-inbox": theirs } } });
+  });
+
+  test("a same-named command without the marker is left alone", async () => {
+    const fixture = createFixture();
+    const binary = binaryPath(fixture.homeDir);
+    writeText(binary);
+    writeText(join(fixture.homeDir, ".zcode", "commands", "plannotator-review.md"), "my own command");
+
+    await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+
+    expect(existsSync(join(fixture.homeDir, ".zcode", "commands", "plannotator-review.md"))).toBe(true);
+  });
+
+  test("removes every marked plannotator-*.md, not only today's four", async () => {
+    const fixture = createFixture();
+    writeText(binaryPath(fixture.homeDir));
+    const commands = join(fixture.homeDir, ".zcode", "commands");
+    writeText(join(commands, "plannotator-review.md"), "<!-- plannotator-managed -->\nreview");
+    writeText(join(commands, "plannotator-future.md"), "<!-- plannotator-managed -->\nfuture");
+    writeText(join(commands, "notes.md"), "<!-- plannotator-managed -->\nnot a plannotator command");
+
+    await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+
+    expect(existsSync(join(commands, "plannotator-review.md"))).toBe(false);
+    expect(existsSync(join(commands, "plannotator-future.md"))).toBe(false);
+    expect(existsSync(join(commands, "notes.md"))).toBe(true);
+  });
+
+  test("recognizes a Windows .EXE hook and leaves a zcode-named user hook alone", async () => {
+    const fixture = createFixture();
+    const configPath = join(fixture.homeDir, ".zcode", "cli", "config.json");
+    writeText(binaryPath(fixture.homeDir));
+    writeJson(configPath, {
+      hooks: {
+        enabled: true,
+        events: {
+          Stop: [{
+            hooks: [
+              { type: "process", command: "C:\\Tools\\Plannotator.EXE", args: ["--origin", "zcode", "zcode-stop-cache"], timeoutMs: 5000 },
+              { type: "process", command: "/home/u/zcode-stuff/bin/plannotator", args: ["--serve"], timeoutMs: 5000 },
+            ],
+          }],
+        },
+      },
+    });
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+
+    expect(result.ok).toBe(true);
+    const config = readJson(configPath);
+    const commands = config.hooks.events.Stop.flatMap((group: { hooks: { command: string }[] }) =>
+      group.hooks.map((hook) => hook.command),
+    );
+    expect(commands).not.toContain("C:\\Tools\\Plannotator.EXE");
+    expect(commands).toContain("/home/u/zcode-stuff/bin/plannotator");
+  });
+
+  test("an empty config is a quiet no-op", async () => {
+    const fixture = createFixture();
+    const configPath = join(fixture.homeDir, ".zcode", "cli", "config.json");
+    writeText(binaryPath(fixture.homeDir));
+    writeText(configPath, "");
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+
+    expect(result.ok).toBe(true);
+    expect(readFileSync(configPath, "utf8")).toBe("");
+  });
+
+  test("--purge removes the reply cache; a plain uninstall keeps it", async () => {
+    const fixture = createFixture();
+    const cache = join(fixture.dataDir, "zcode-last", "messages.jsonl");
+    writeText(cache, "{}\n");
+    writeText(binaryPath(fixture.homeDir));
+
+    await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(existsSync(cache)).toBe(true);
+
+    const purged = await runPlannotatorUninstall({ purge: true, dryRun: false }, fixture.environment);
+    expect(purged.ok).toBe(true);
+    expect(existsSync(join(fixture.dataDir, "zcode-last"))).toBe(false);
   });
 });

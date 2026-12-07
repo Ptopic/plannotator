@@ -21,6 +21,7 @@ import {
   startAnnotateServer as startPiAnnotateServer,
   startPlanReviewServer as startPiPlanServer,
 } from "../../apps/pi-extension/server";
+import { checkoutIsScratch, makeOutsideScratch } from "../../tests/helpers/outside-scratch";
 
 const SPA_HTML = "<!doctype html><html><body>SPA fallback</body></html>";
 
@@ -40,6 +41,7 @@ const ENV_KEYS = [
   "PLANNOTATOR_DATA_DIR",
   "PLANNOTATOR_PORT",
   "PLANNOTATOR_REMOTE",
+  "PLANNOTATOR_TEST_SANDBOX",
 ] as const;
 const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
 
@@ -60,6 +62,15 @@ beforeAll(() => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\n${fm}\n---\n# ${name}\n`);
   }
+  // An enabled Claude Code plugin with one skill, listed under its namespaced name.
+  const installPath = join(home, ".claude", "plugins", "cache", "market", "endpoint-plugin", "v1");
+  mkdirSync(join(installPath, "skills", "plugged"), { recursive: true });
+  writeFileSync(join(installPath, "skills", "plugged", "SKILL.md"), "---\nname: plugged\n---\n# plugged\n");
+  writeFileSync(
+    join(home, ".claude", "plugins", "installed_plugins.json"),
+    JSON.stringify({ version: 2, plugins: { "endpoint-plugin@market": [{ scope: "user", installPath }] } }),
+  );
+  writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "endpoint-plugin@market": true } }));
   // A real file outside every skill root, for the traversal probe below.
   writeFileSync(join(home, "outside.md"), "must never be served");
 });
@@ -157,8 +168,39 @@ describe("GET /api/skills route wiring", () => {
           humanOnly: true,
           dir: join(home, ".claude", "skills", "endpoint-human-only"),
         });
+        expect(byName.get("endpoint-plugin:plugged")).toMatchObject({
+          root: "claude",
+          dir: join(home, ".claude", "plugins", "cache", "market", "endpoint-plugin", "v1", "skills", "plugged"),
+        });
       } finally {
         server.stop();
+      }
+    });
+  }
+});
+
+// Both runtimes: Pi runs its own vendored copy of the loader.
+describe.skipIf(checkoutIsScratch)("GET /api/skills under the test sandbox", () => {
+  for (const serverCase of serverCases) {
+    test(`${serverCase.name}: a home that is not scratch is read only outside the sandbox`, async () => {
+      const outside = makeOutsideScratch();
+      const server = await serverCase.start();
+      try {
+        const dir = join(outside, ".claude", "skills", "outside-skill");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "SKILL.md"), "---\nname: outside-skill\n---\n# outside-skill\n");
+        process.env.HOME = outside;
+        process.env.CLAUDE_CONFIG_DIR = join(outside, ".claude");
+        const names = async () =>
+          ((await (await fetch(`${server.url}/api/skills`)).json()) as { skills: Array<{ name: string }> }).skills.map((s) => s.name);
+
+        process.env.PLANNOTATOR_TEST_SANDBOX = "1";
+        expect(await names()).not.toContain("outside-skill");
+        delete process.env.PLANNOTATOR_TEST_SANDBOX;
+        expect(await names()).toContain("outside-skill");
+      } finally {
+        server.stop();
+        rmSync(outside, { recursive: true, force: true });
       }
     });
   }

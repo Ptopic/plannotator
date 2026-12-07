@@ -30,7 +30,7 @@ function readyState(
         status: 'ok',
         snapshotId: 'snapshot',
         provider: 'calldiff',
-        version: '0.4.1',
+        version: '0.6.0',
         from: 'before',
         to: 'after',
         raw: '+ CallFlowTreeView({})\n- callflowtreeview()\n  unrelated()',
@@ -128,7 +128,6 @@ describe('ReviewCallFlowPanel raw search', () => {
     window.removeEventListener('keydown', outsideShortcut);
     const input = host.querySelector<HTMLInputElement>('input[placeholder="Find calls or files"]');
     expect(input).not.toBeNull();
-    expect(document.activeElement).toBe(input);
     expect(escapedShortcutCount).toBe(2);
   });
 

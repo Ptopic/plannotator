@@ -5,6 +5,8 @@
  * CodeNavRuntime implementation to run subprocess commands.
  */
 
+import { parseDiffGitHeader, parseDiffMetadataPathLines, patchHeaderLines, splitPatchFiles } from "./diff-paths";
+
 function validateFilePath(filePath: string): void {
   if (filePath.includes("..") || filePath.startsWith("/")) {
     throw new Error("Invalid file path");
@@ -130,20 +132,40 @@ export interface CodeNavHoverResponse {
 // Constants
 // ---------------------------------------------------------------------------
 
-const CODE_NAV_IGNORED_GLOBS = [
+/**
+ * Directory exclusions are split in two (#1558).
+ *
+ * A ripgrep glob with no slash matches a path SEGMENT at any depth, so
+ * `--glob !vendor` prunes every directory named `vendor` anywhere in the tree
+ * — including a first-party Java package such as
+ * `src/main/java/com/example/vendor/app/`, whose symbols then resolve to
+ * "No results". The same trap applies to `target` (Maven's build dir, but also
+ * an ordinary package/module name) and to `build` / `dist` / `coverage`, which
+ * are common nested directories in monorepos and in source trees alike.
+ *
+ * ALWAYS_IGNORED names can only ever be tool output, so they stay excluded at
+ * any depth. ROOT_ONLY names are ambiguous and are excluded only at the search
+ * root (`--glob !/vendor`, anchored like a gitignore rule); nested copies that
+ * really are build output are already skipped by ripgrep's default .gitignore
+ * handling.
+ */
+const CODE_NAV_ALWAYS_IGNORED_DIRS = [
   "node_modules",
   ".git",
-  "dist",
-  "build",
   ".next",
   "__pycache__",
   ".turbo",
   ".cache",
-  "target",
-  "vendor",
-  "coverage",
   ".venv",
   ".pytest_cache",
+];
+
+const CODE_NAV_ROOT_ONLY_IGNORED_DIRS = [
+  "vendor",
+  "target",
+  "build",
+  "dist",
+  "coverage",
 ];
 
 const RG_TYPE_MAP: Record<string, string> = {
@@ -261,20 +283,107 @@ function isTestFile(filePath: string): boolean {
 // rg argument construction
 // ---------------------------------------------------------------------------
 
-export function buildRgArgs(symbol: string, language?: string): string[] {
+/** Path segments of a repo-relative file path, `/` and `\` alike. */
+function pathSegments(filePath: string): Set<string> {
+  return new Set(splitPath(filePath));
+}
+
+/** Ordered path segments, `/` and `\` alike, with `.` and empties dropped. */
+function splitPath(filePath: string): string[] {
+  return filePath.split(/[/\\]/).filter((segment) => segment && segment !== ".");
+}
+
+/**
+ * Is `matchPath` allowed for a request that came from `originFilePath`?
+ *
+ * The origin-file exemption (#1558) lifts a directory exclusion so a symbol in
+ * a changed file can always find its own siblings. Lifting the GLOB, though,
+ * lifts it for the whole tree: a request from
+ * `src/main/java/com/example/vendor/app/Widget.java` also started returning
+ * matches from the repo-ROOT `vendor/`, which is exactly the third-party tree
+ * the exclusion exists for (#1559 follow-up).
+ *
+ * So the exemption is narrowed to the directory INSTANCE the origin lives in:
+ * a match under an excluded directory is kept only when that same directory is
+ * an ancestor of the origin file. Root-only names are additionally only
+ * considered at the search root, which is where `--glob !/vendor` prunes.
+ */
+export function isCodeNavPathAllowed(
+  matchPath: string,
+  originFilePath?: string,
+): boolean {
+  const segments = splitPath(matchPath);
+  const origin = originFilePath ? splitPath(originFilePath) : [];
+  // Only directory segments can be excluded; the last segment is the file.
+  for (let i = 0; i < segments.length - 1; i++) {
+    const name = segments[i]!;
+    const excluded =
+      CODE_NAV_ALWAYS_IGNORED_DIRS.includes(name) ||
+      (i === 0 && CODE_NAV_ROOT_ONLY_IGNORED_DIRS.includes(name));
+    if (!excluded) continue;
+    if (!isAncestorOfOrigin(segments, origin, i)) return false;
+  }
+  return true;
+}
+
+/** Do `segments[0..i]` name the same directory the origin sits under? */
+function isAncestorOfOrigin(
+  segments: string[],
+  origin: string[],
+  i: number,
+): boolean {
+  if (origin.length <= i + 1) return false;
+  for (let j = 0; j <= i; j++) {
+    if (origin[j] !== segments[j]) return false;
+  }
+  return true;
+}
+
+/** rg's `--max-count`: it reports this many matching lines of a file, then stops reading it. */
+const RG_MAX_COUNT = 50;
+
+export function buildRgArgs(
+  symbol: string,
+  language?: string,
+  /**
+   * Repo-relative path the request originated from. Belt and braces for
+   * #1558: a segment the origin file itself lives under is never excluded for
+   * that request, so a symbol in a changed file can always find its own
+   * siblings even if the directory name looks like tool output.
+   */
+  originFilePath?: string,
+): string[] {
   const args: string[] = [
     "--json",
     "--line-number",
     "--column",
     "--max-count",
-    "50",
+    String(RG_MAX_COUNT),
     "--max-filesize",
     "1M",
     "--no-messages",
   ];
 
-  for (const dir of CODE_NAV_IGNORED_GLOBS) {
+  const originSegments = originFilePath
+    ? pathSegments(originFilePath)
+    : new Set<string>();
+  // Which directory the origin file sits at the TOP of, if any. A root-only
+  // glob prunes the search root alone, so only an origin that actually lives
+  // under that root directory needs the exclusion lifted — a first-party
+  // package deeper in the tree (`src/…/vendor/app/`) was never pruned by it,
+  // and lifting it for that request un-excluded the real `vendor/` (#1559).
+  const originRoot = originFilePath ? (splitPath(originFilePath)[0] ?? "") : "";
+
+  for (const dir of CODE_NAV_ALWAYS_IGNORED_DIRS) {
+    if (originSegments.has(dir)) continue;
     args.push("--glob", `!${dir}`);
+  }
+
+  for (const dir of CODE_NAV_ROOT_ONLY_IGNORED_DIRS) {
+    if (originRoot === dir) continue;
+    // Leading slash anchors the glob to the search root, so only a top-level
+    // `vendor/` (etc.) is pruned — not a same-named package deeper in the tree.
+    args.push("--glob", `!/${dir}`);
   }
 
   if (language) {
@@ -291,25 +400,66 @@ export function buildRgArgs(symbol: string, language?: string): string[] {
 // rg JSON output parsing
 // ---------------------------------------------------------------------------
 
+/** rg sends text that is not valid UTF-8 as base64 `bytes`, with no `text`. */
+interface RgText {
+  text?: string;
+  bytes?: string;
+}
+
 interface RgMatchData {
-  path: { text: string };
-  lines: { text: string };
+  path: RgText;
+  lines: RgText;
   line_number: number;
   submatches: Array<{ start: number; end: number }>;
 }
 
 const PARSE_CAP = 500;
 
+/**
+ * rg prints paths relative to the search root as `./src/a.ts`, or `.\src\a.ts`
+ * on Windows. Return the repo-relative form with forward slashes, which is
+ * what the file endpoint accepts.
+ */
+export function normalizeRgPath(
+  rgPath: string,
+  platform: string = process.platform,
+): string {
+  const slashed = platform === "win32" ? rgPath.replace(/\\/g, "/") : rgPath;
+  return slashed.startsWith("./") ? slashed.slice(2) : slashed;
+}
+
+/** A line's text, decoded leniently from `bytes` when rg could not send it as text. */
+function rgLineText(lines: RgText | undefined): string | null {
+  if (typeof lines?.text === "string") return lines.text;
+  if (typeof lines?.bytes !== "string") return null;
+  return Buffer.from(lines.bytes, "base64").toString("utf8");
+}
+
 export function parseRgJsonOutput(
   stdout: string,
   symbol: string,
   language?: string,
+  originFilePath?: string,
+  platform: string = process.platform,
 ): CodeNavLocation[] {
   const locations: CodeNavLocation[] = [];
+  const originLocations: CodeNavLocation[] = [];
   const lines = stdout.split("\n");
+  // The origin path as it appears inside rg's JSON, so lines past the cap that
+  // cannot be the origin file are skipped without being parsed. On Windows rg
+  // prints it with backslashes; normalizeRgPath takes either separator there.
+  const originsInJson = !originFilePath
+    ? []
+    : [
+        originFilePath,
+        ...(platform === "win32" ? [originFilePath.replaceAll("/", "\\")] : []),
+      ].map((path) => JSON.stringify(path).slice(1, -1));
 
   for (const line of lines) {
-    if (locations.length >= PARSE_CAP) break;
+    if (locations.length >= PARSE_CAP) {
+      if (!originFilePath) break;
+      if (!originsInJson.some((origin) => line.includes(origin))) continue;
+    }
     if (!line.trim()) continue;
 
     let parsed: { type: string; data: RgMatchData };
@@ -322,14 +472,30 @@ export function parseRgJsonOutput(
     if (parsed.type !== "match") continue;
 
     const d = parsed.data;
-    const snippet = d.lines.text.trimEnd();
+    // rg sends a path or line that is not valid UTF-8 as `bytes`, with no text.
+    // On Windows those past the cap were never read. Reading one would throw.
+    if (
+      platform === "win32" &&
+      locations.length >= PARSE_CAP &&
+      (d.path.text === undefined || d.lines.text === undefined)
+    ) {
+      continue;
+    }
+    // A path in `bytes` names a file the file endpoint could not open: skip it.
+    if (typeof d.path.text !== "string") continue;
+    const filePath = normalizeRgPath(d.path.text, platform);
+    // rg's parallel output order is arbitrary. Keep origin-file matches even
+    // after the repository-wide cap, so ranking can still prefer that file.
+    const target = filePath === originFilePath ? originLocations : locations;
+    if (target.length >= PARSE_CAP) continue;
+    // A line in `bytes` is still a match: show it, invalid bytes as U+FFFD.
+    const lineText = rgLineText(d.lines);
+    if (lineText === null) continue;
+    const snippet = lineText.trimEnd();
     const column = d.submatches?.[0]?.start ?? 0;
     const kind = classifyMatch(snippet, symbol, language);
-    const filePath = d.path.text.startsWith("./")
-      ? d.path.text.slice(2)
-      : d.path.text;
 
-    locations.push({
+    target.push({
       kind,
       confidence: kind === "definition" ? "likely" : "possible",
       filePath,
@@ -339,7 +505,7 @@ export function parseRgJsonOutput(
     });
   }
 
-  return locations;
+  return [...originLocations, ...locations].slice(0, PARSE_CAP);
 }
 
 // ---------------------------------------------------------------------------
@@ -390,12 +556,20 @@ export function classifyMatch(
 // Ranking
 // ---------------------------------------------------------------------------
 
+/**
+ * Definitions a response keeps when references alone would fill it. More than
+ * one, because the client jumps straight to a definition that is the only one.
+ */
+const DEFINITION_ROOM = 5;
+
 export function rankLocations(
   locations: CodeNavLocation[],
   context: {
     sourceFilePath: string;
     changedFiles: string[];
     isTestFile: boolean;
+    /** Give the best-ranked definitions their places before any reference. */
+    keepDefinitions?: boolean;
   },
   cap = 50,
 ): { definitions: CodeNavLocation[]; references: CodeNavLocation[]; capped: boolean } {
@@ -418,7 +592,19 @@ export function rankLocations(
   }
 
   const sorted = [...locations].sort((a, b) => score(b) - score(a));
-  const truncated = sorted.slice(0, cap);
+  let truncated = sorted.slice(0, cap);
+
+  if (context.keepDefinitions) {
+    const kept = sorted
+      .filter((l) => l.kind === "definition")
+      .slice(0, Math.min(DEFINITION_ROOM, cap));
+    truncated = [
+      ...kept,
+      ...sorted
+        .filter((l) => l.kind === "reference")
+        .slice(0, cap - kept.length),
+    ];
+  }
 
   return {
     definitions: truncated.filter((l) => l.kind === "definition"),
@@ -434,11 +620,19 @@ export function rankLocations(
 export function extractChangedFiles(patch: string | null): string[] {
   if (!patch) return [];
   const set = new Set<string>();
-  const re = /^diff --git a\/(.+?) b\/(.+)$/gm;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(patch)) !== null) {
-    set.add(m[1]);
-    set.add(m[2]);
+  for (const file of splitPatchFiles(patch).files) {
+    const lines = patchHeaderLines(file);
+    // Git quotes each side independently, but rename and copy metadata puts each path on its own line.
+    const metadata = parseDiffMetadataPathLines(lines);
+    if (metadata.oldPath && metadata.newPath) {
+      set.add(metadata.oldPath);
+      set.add(metadata.newPath);
+      continue;
+    }
+    // The header parser reads a CRLF header's paths without its trailing `\r`.
+    const { oldPath, newPath } = parseDiffGitHeader(lines[0] ?? "");
+    if (oldPath) set.add(oldPath);
+    if (newPath) set.add(newPath);
   }
   return [...set];
 }
@@ -477,6 +671,115 @@ export function validateCodeNavRequest(
 
 let rgAvailable: boolean | null = null;
 
+/**
+ * Search `files` again past RG_MAX_COUNT, for the definitions rg had not
+ * reached. Null when they cannot be told for sure: a file that reaches the
+ * limit here fills the parse cap by itself.
+ */
+async function findDefinitionsIn(
+  files: string[],
+  runtime: CodeNavRuntime,
+  request: CodeNavRequest,
+  cwd: string,
+  timeoutMs: number,
+): Promise<CodeNavLocation[] | null> {
+  if (timeoutMs <= 0) return null;
+  try {
+    const result = await runtime.runCommand(
+      "rg",
+      [
+        "--json",
+        "--line-number",
+        "--column",
+        "--max-count",
+        String(PARSE_CAP),
+        "--no-messages",
+        "--word-regexp",
+        "--",
+        escapeRegex(request.symbol),
+        ...files.map((file) => `./${file}`),
+      ],
+      { cwd, timeoutMs },
+    );
+    if (result.exitCode !== 0) return null;
+    const all = parseRgJsonOutput(result.stdout, request.symbol, request.language);
+    return all.length < PARSE_CAP
+      ? all.filter((l) => l.kind === "definition")
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A comment, by how the line starts. `#[` opens a Rust attribute. */
+const COMMENT_LINE = /^\s*(?:\/\/|\/?\*|#(?!\[))/;
+
+/** A file named as a test, `a.test.ts` or `a.spec.ts`. Nothing imports from one. */
+const TEST_FILE_NAME = /\.(?:test|spec)\.[^/]*$/i;
+
+/** An indented `const`, `let` or `var` with no `export`: a local of some function. */
+function isLocal(loc: CodeNavLocation, request: CodeNavRequest): boolean {
+  if (!/^\s+(?!\s|export\b)/.test(loc.snippet)) return false;
+  const { symbolKind } = classifyMatchDetailed(
+    loc.snippet,
+    request.symbol,
+    request.language,
+  );
+  return symbolKind === "const" || symbolKind === "variable";
+}
+
+/**
+ * Can a use in the request's file mean this definition? Not a comment that
+ * reads like one, nor one in another test file, nor one in a test when the
+ * file is no test, nor a local of a function in another file, nor a local
+ * further down the same file (a local comes before its uses).
+ */
+function canBeMeant(loc: CodeNavLocation, request: CodeNavRequest): boolean {
+  if (COMMENT_LINE.test(loc.snippet)) return false;
+  if (loc.filePath === request.filePath) {
+    return loc.line < request.line || !isLocal(loc, request);
+  }
+  if (TEST_FILE_NAME.test(loc.filePath)) return false;
+  if (isTestFile(loc.filePath) && !isTestFile(request.filePath)) return false;
+  return !isLocal(loc, request);
+}
+
+/**
+ * `found` plus the definitions rg stopped short of, when the origin's own
+ * references would take every place in the response and it shows no definition
+ * of its own. Null when that is not the case, when the definitions are not all
+ * known, or when none of them can be the one.
+ */
+async function withHiddenDefinitions(
+  found: CodeNavLocation[],
+  runtime: CodeNavRuntime,
+  request: CodeNavRequest,
+  cwd: string,
+  timeoutMs: number,
+): Promise<CodeNavLocation[] | null> {
+  const perFile = new Map<string, CodeNavLocation[]>();
+  for (const loc of found) {
+    const rows = perFile.get(loc.filePath);
+    if (rows) rows.push(loc);
+    else perFile.set(loc.filePath, [loc]);
+  }
+  // Files rg stopped reading before it saw a definition in them.
+  const cutOff = [...perFile]
+    .filter(
+      ([, rows]) =>
+        rows.length >= RG_MAX_COUNT && rows.every((l) => l.kind === "reference"),
+    )
+    .map(([filePath]) => filePath);
+  if (!cutOff.includes(request.filePath)) return null;
+
+  const hidden = await findDefinitionsIn(cutOff, runtime, request, cwd, timeoutMs);
+  if (!hidden) return null;
+  const all = [...hidden, ...found];
+  return all.some((l) => l.kind === "definition" && canBeMeant(l, request))
+    ? all
+    : null;
+}
+
 export async function resolveCodeNav(
   runtime: CodeNavRuntime,
   request: CodeNavRequest,
@@ -509,12 +812,11 @@ export async function resolveCodeNav(
     };
   }
 
-  const args = buildRgArgs(request.symbol, request.language);
+  const args = buildRgArgs(request.symbol, request.language, request.filePath);
 
-  const result = await runtime.runCommand("rg", args, {
-    cwd,
-    timeoutMs: options?.timeoutMs ?? 5000,
-  });
+  const timeoutMs = options?.timeoutMs ?? 5000;
+  const searchStart = Date.now();
+  const result = await runtime.runCommand("rg", args, { cwd, timeoutMs });
 
   // Exit code 1 = no matches (normal), exit code 2 = error
   if (result.exitCode === 2) {
@@ -528,16 +830,33 @@ export async function resolveCodeNav(
     };
   }
 
-  const locations = parseRgJsonOutput(
+  const parsed = parseRgJsonOutput(
     result.stdout,
     request.symbol,
     request.language,
+    request.filePath,
+  );
+  const found = parsed.filter((loc) =>
+    isCodeNavPathAllowed(loc.filePath, request.filePath),
   );
 
-  const ranked = rankLocations(locations, {
+  // Only a search that saw every match can tell which definitions there are.
+  const complete = result.exitCode === 0 && parsed.length < PARSE_CAP;
+  const withHidden = complete
+    ? await withHiddenDefinitions(
+        found,
+        runtime,
+        request,
+        cwd,
+        timeoutMs - (Date.now() - searchStart),
+      )
+    : null;
+
+  const ranked = rankLocations(withHidden ?? found, {
     sourceFilePath: request.filePath,
     changedFiles,
     isTestFile: isTestFile(request.filePath),
+    keepDefinitions: withHidden !== null,
   });
 
   return {

@@ -1,5 +1,6 @@
 import React, { createContext, useContext } from 'react';
-import type { CallFlowAnnotationTarget, CodeAnnotation, CodeAnnotationType, SelectedLineRange, TokenAnnotationMeta, ConventionalLabel, ConventionalDecoration, Annotation, CommentAnnotation, ArtifactAnnotationMeta } from '@plannotator/ui/types';
+import type { CallFlowAnnotationTarget, CodeAnnotation, CodeAnnotationType, SelectedLineRange, TokenAnnotationMeta, ConventionalLabel, ConventionalDecoration, Annotation, CommentAnnotation, ArtifactAnnotationMeta, ImageAttachment, MarkdownPreviewAnchor } from '@plannotator/ui/types';
+import type { MarkdownPreviewController } from '../hooks/useMarkdownPreview';
 import type { CommentAskAIHandler } from '@plannotator/ui/components/CommentPopover';
 import type { AgentJobInfo } from '@plannotator/ui/types';
 import type { DiffFile, AnnotationScrollTarget } from '../types';
@@ -8,12 +9,23 @@ import type { ReviewSearchMatch } from '../utils/reviewSearch';
 import type { PRMetadata, PRContext } from '@plannotator/shared/pr-types';
 import type { PRArtifact } from '../utils/prArtifacts';
 import type { PRDiffScope } from '@plannotator/shared/pr-stack';
+import type { SemanticDiffChange } from '@plannotator/shared/semantic-diff-types';
 import type { FeedbackDiffContext } from '../utils/exportFeedback';
 import type { SuggestionHunk } from '../edit/deriveSuggestions';
 import type { EditSelectionComment } from '../edit/useEditSession';
 import type { CallFlowAnalysisState } from '../hooks/useCallFlowAnalysis';
 import type { CallFlowInstallController } from '../hooks/useCallFlowInstall';
 import type { CallFlowAdvert, CallFlowNode } from '@plannotator/shared/call-flow-types';
+import type { CallTreeDoc } from '@plannotator/shared/call-tree';
+import type { HostLineNote } from '../components/hostLineNotes';
+import type { CodeFileAnnotationInput } from '@plannotator/ui/components/CodeFilePopout';
+import type { ChangedFileView } from '../components/FileViewSwitch';
+import type { DiagramEngineUrls } from '../utils/diagramEngineContract';
+import type { SemDiffClient } from '../semDiff/semDiffClient';
+import type { SemanticChoices } from '../semDiff/semanticChoices';
+import type { PowerUpConfig, PowerUpStatus } from '../semDiff/powerUp';
+import type { AllFilesLineTarget } from '../components/AllFilesCodeView';
+import type { GuideRevealLines, GuideRevealTarget } from '@plannotator/guide-viewer/host';
 
 /** One-shot request to open the native code-annotation composer on a source range. */
 export interface LineAnnotationComposeRequest {
@@ -29,12 +41,24 @@ export interface LineAnnotationComposeRequest {
  * to panels registered in dockview's static component map (which can't
  * receive arbitrary props from a parent).
  */
+/** A Call tree opened from a hunk, and the hunk it came from. */
+export interface CallTreeRequest {
+  readonly doc: CallTreeDoc;
+  readonly origin: { readonly filePath: string; readonly line: number; readonly side: 'old' | 'new' };
+  readonly token: number;
+}
+
 export interface ReviewState {
   // Files & diff
   files: DiffFile[];
+  filteredDiffFiles?: DiffFile[];
+  onClearFileFilter?: () => void;
   rawPatch: string;
   focusedFileIndex: number;
   focusedFilePath: string | null;
+  /** A single-file diff panel is the active dock panel (and the guide is not
+   *  open): the file-level keys (`N` / `Shift+N`) act on the focused file. */
+  isDiffPanelActive?: boolean;
   diffStyle: 'split' | 'unified';
   /** Compact touch shells use a session-only style so desktop preferences stay untouched. */
   onDiffStyleChange: (style: 'split' | 'unified') => void;
@@ -65,6 +89,46 @@ export interface ReviewState {
   agentCwd?: string | null;
   /** Whether live-working-tree actions match the snapshot currently shown. */
   canUseLiveWorkspaceActions?: boolean;
+  /** False when hunk-context expansion has no source to expand from — a static
+   *  patch review has no working tree, so `/api/file-content` answers 400 and
+   *  the diff views must not ask. Absent means available (every VCS session). */
+  contextExpansionAvailable?: boolean;
+  /** True when the server advertised `imagePreviewSupported`: changed images
+   *  render as Before/After previews through `/api/review-image`. Absent or
+   *  false keeps the plain binary notice and issues no image requests. */
+  imagePreviewAvailable?: boolean;
+  lfsImagePreviewAvailable?: boolean;
+  /** The snapshot the server is serving (every mode, PR included); image
+   *  preview requests are bound to it. */
+  snapshotId?: string;
+  /** Markdown file views (Source / Changes / Read, one menu per Markdown
+   *  file). Absent when the server did not advertise
+   *  `markdownPreviewSupported` or has no full contents (static patch): no
+   *  preview UI renders anywhere. */
+  markdownPreview?: MarkdownPreviewController;
+  /** Where the review server serves the diagram engine (`diagramEngine` on
+   *  `/api/diff`). With it, Mermaid and Graphviz fences in Markdown previews
+   *  and guide overviews draw as diagrams, the engine imported on the first
+   *  such fence; absent, they show as code. */
+  diagramEngine?: DiagramEngineUrls | null;
+  semDiffClient?: SemDiffClient | null;
+  /** Each file's "Show in the diff" switch, shared by All changes and the file's own tab. */
+  semanticChoices?: SemanticChoices;
+  powerUp?: PowerUpConfig;
+  onPowerUpStatus?: (status: PowerUpStatus) => void;
+  rejectPowerUpLink?: (candidateId: string) => void;
+  revealInAllChanges?: (path: string, range: SelectedLineRange) => void;
+  semanticChanges?: readonly SemanticDiffChange[];
+  allFilesLineTarget?: AllFilesLineTarget | null;
+  openRepoFileAt?: (path: string, line: number) => void;
+  /** Commit a comment made by selecting text in a previewed Markdown file
+   *  (file-scoped, carries the quote). */
+  onAddMarkdownPreviewComment?: (
+    filePath: string,
+    comment: { id: string; text: string; anchor: MarkdownPreviewAnchor; images?: ImageAttachment[] },
+  ) => void;
+  /** Ask AI about a selection in a previewed Markdown file; absent without AI. */
+  onAskAIForMarkdownPreview?: CommentAskAIHandler;
 
   // Annotations
   allAnnotations: CodeAnnotation[];
@@ -93,14 +157,44 @@ export interface ReviewState {
   /** Sink for a comment authored through the edit session's Selection Action
    * ("Make annotation"): line-scoped comment on pristine new-side lines. */
   onAddEditorCommentForFile: (filePath: string, comment: EditSelectionComment) => void;
-  onAddFileComment: (text: string) => void;
-  onAddFileCommentForFile: (filePath: string, text: string) => void;
+  /** A file's comment box: its words and what was attached (pictures, files). */
+  onAddFileComment: (text: string, images?: ImageAttachment[]) => void;
+  onAddFileCommentForFile: (filePath: string, text: string, images?: ImageAttachment[]) => void;
+  /** Explorer (step 2): a changed file's view, Changes or Whole file. Absent: no switch. */
+  fileViewOf?: (filePath: string) => ChangedFileView;
+  onFileViewChange?: (filePath: string, view: ChangedFileView) => void;
+  /** A comment made in a whole-file view (a changed file's Whole file, or a
+   *  file the review does not change). `inDiff`: the lines sit in one hunk. */
+  onAddWholeFileAnnotation?: (input: CodeFileAnnotationInput, options: { inDiff: boolean }) => void;
+  /** Keep a preview tab (a comment in it, a double click on its tab). */
+  onKeepFileTab?: (panelId: string) => void;
+  onOpenToSide?: (filePath: string) => void;
+  /** Explorer (step 3): a jump's landing line, and where it came from. */
+  revealTarget?: import('../utils/explorerNavigation').RevealTarget | null;
+  jumpCrumb?: import('../utils/explorerNavigation').JumpCrumb | null;
+  /** Back / forward across jumps (absent: no history in this host). */
+  navigation?: {
+    canBack: boolean;
+    canForward: boolean;
+    back: () => void;
+    forward: () => void;
+    backTo?: import('../utils/explorerNavigation').NavLocation | null;
+    forwardTo?: import('../utils/explorerNavigation').NavLocation | null;
+  };
+  /** Where F12 looks: the token under the pointer in a diff, and the last one clicked. */
+  onTokenTarget?: import('../utils/tokenTarget').TokenTargetHandler;
+  /** The same for a whole-file view, and its Cmd+click (references). */
+  fileTokens?: (filePath: string) => import('../components/RepoFileView').FileTokenHandlers;
+  /** A result of the references panel opened in a tab at its line. */
+  onOpenCodeNavLocation?: (location: import('@plannotator/shared/code-nav').CodeNavLocation) => void;
   onEditAnnotation: (id: string, text?: string, suggestedCode?: string, originalCode?: string, conventionalLabel?: ConventionalLabel | null, decorations?: ConventionalDecoration[]) => void;
   /** Highlight a comment without moving the viewport (in-diff click). */
   onSelectAnnotation: (id: string | null) => void;
   /** Select AND scroll the diff to a comment (sidebar / findings-list click). */
   onNavigateToAnnotation: (id: string | null) => void;
   onDeleteAnnotation: (id: string) => void;
+  onExplainAnnotation: (id: string) => void;
+  agentFindingSources: ReadonlySet<string>;
 
   // PR description prose annotations (comment-only; text-anchored Annotation[],
   // kept separate from the diff CodeAnnotation[] above).
@@ -153,7 +247,7 @@ export interface ReviewState {
   canStagePath?: (filePath: string) => boolean;
   /** Worktree path parsed from the live diffType when it's a
    *  `worktree:<path>:<subType>` string; null for the main tree and PR mode.
-   *  Feeds jobMatchesReviewContext's third argument so guide/tour context
+   *  Feeds jobMatchesReviewContext's third argument so guide context
    *  matching is worktree-aware (populated from App.tsx's
    *  activeWorktreePath memo — the same parse that drives the sections/tree
    *  UI, so context matching aligns with what's on screen). */
@@ -164,13 +258,14 @@ export interface ReviewState {
    *  card opens and its section CodeView expands + scrolls to the virtualized
    *  file item. Cleared when the guide closes so a reopen doesn't replay the
    *  last reveal. */
-  guideRevealFile?: { path: string; token: number } | null;
+  guideRevealFile?: GuideRevealTarget | null;
   /** Sets guideRevealFile with a fresh token. Entry point for jumps that
-   *  originate INSIDE the guide (section file chips) so they get the same
+   *  originate INSIDE the guide (section file chips, `code:` links with their
+   *  `#L` lines) so they get the same
    *  expand-focus-scroll treatment as the sidebar paths above — a direct
    *  scrollIntoView would land on a bare header when the target diff is
    *  collapsed (marked viewed). */
-  onGuideRevealFile?: (filePath: string) => void;
+  onGuideRevealFile?: (filePath: string, lines?: GuideRevealLines) => void;
   stageError: string | null;
 
   // Search
@@ -208,6 +303,9 @@ export interface ReviewState {
   prContext: PRContext | null;
   /** Viewable attachments harvested from the current hosted PR/MR context. */
   prArtifacts: readonly PRArtifact[];
+  openPRArtifact: (artifactId: string) => void;
+  prArtifactFocus: { readonly id: string; readonly seq: number } | null;
+  onPRArtifactFocusHandled: (seq: number) => void;
   isPRContextLoading: boolean;
   prContextError: string | null;
   fetchPRContext: () => void;
@@ -220,7 +318,7 @@ export interface ReviewState {
   onAllFilesFileScrolledPast: (filePath: string) => void;
   isAllFilesActive: boolean;
   // Which left panel drives the all-files item order ('list' = sections order).
-  allFilesOrder: 'tree' | 'list';
+  allFilesOrder: import('../components/AllFilesCodeView').AllFilesOrder;
   // All-files collapse-all toggle — the AllFilesCodeView registers its handler
   // here; the dock header's button (ReviewDockRightActions) invokes it.
   allFilesAllCollapsed: boolean;
@@ -232,7 +330,6 @@ export interface ReviewState {
   commitInfo: import('@plannotator/shared/types').CommitDiffInfo | null;
   semanticDiffAvailable: boolean;
   isSemanticDiffActive: boolean;
-  onSemanticDiffUnavailable: () => void;
   onSemanticDiffLoadError: () => boolean;
   onSemanticDiffLoadSuccess: () => void;
   callFlowAvailable: boolean;
@@ -245,20 +342,28 @@ export interface ReviewState {
   openCallFlowPanel: () => void;
   /** Opt-in runtime install controller backing the Dock's install funnel. */
   callFlowInstall: CallFlowInstallController;
-
-  // Tour
-  openTourPanel: (jobId: string) => void;
+  /** The "Call tree" entries drawn on hunks (empty unless Call flow has a tree for them). Optional: other hosts draw none. */
+  callTreeHunkNotes?: readonly HostLineNote[];
+  /** The tree a hunk's "Call tree" entry opened, shown by the Call flow tab; bumps `token` per open. */
+  callTreeRequest?: CallTreeRequest | null;
+  /** Open a Call tree row's line: the diff when the line is in it, else the file's whole-file view. */
+  openCallTreeNode?: (node: CallFlowNode) => void;
+  /** Escape in a tree opened from a hunk: back to that hunk. */
+  returnFromCallTree?: () => void;
+  /** Stop showing the hunk's tree (the tab's own trees again). */
+  clearCallTreeRequest?: () => void;
 
   // Guide — optional because not every host wires a guide takeover surface.
   openGuide?: (jobId: string) => void;
 
   // Code navigation
   onCodeNavRequest?: (request: import('@plannotator/shared/code-nav').CodeNavRequest) => void;
-  /** Token hover cards. Undefined whenever the gate or the setting is off. */
+  /** Token hover cards. Undefined whenever the gate or the setting is off.
+   *  Returns false for a token that is not a symbol (no hover affordance). */
   onTokenHoverEnter?: (
     props: import('@pierre/diffs').DiffTokenEventBaseProps,
     filePath: string,
-  ) => void;
+  ) => boolean;
   onTokenHoverLeave?: () => void;
   codeNavResult: import('@plannotator/shared/code-nav').CodeNavResponse | null;
   codeNavIsLoading: boolean;

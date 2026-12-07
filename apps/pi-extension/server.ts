@@ -34,6 +34,8 @@ export {
 	getVcsContext,
 	getVcsDiffFingerprint,
 	getVcsFileContentsForDiff,
+	getVcsFileBytesForDiff,
+	listVcsFiles,
 	prepareLocalReviewDiff,
 	resolveInitialDiffType,
 	resolveVcsCwd,

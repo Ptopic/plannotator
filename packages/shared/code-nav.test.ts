@@ -1,11 +1,17 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   buildRgArgs,
+  isCodeNavPathAllowed,
+  resolveCodeNav,
   buildSignature,
   classifyMatch,
   classifyMatchDetailed,
   rankLocations,
   parseRgJsonOutput,
+  normalizeRgPath,
   resolveCodeNavHover,
   resetRgCache,
   scanDocComment,
@@ -224,6 +230,27 @@ describe("rankLocations", () => {
     expect(result.references[0].filePath).toBe("src/changed.ts");
   });
 
+  // The set rankLocations receives is extractChangedFiles' output. Git quotes
+  // non-ASCII path bytes, and a quoted header used to yield no changed files at
+  // all, so the file whose change the review is about lost its boost.
+  test("a C-quoted changed path still gets the changed-file boost", () => {
+    const changedFiles = extractChangedFiles(
+      `diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"`,
+    );
+    const result = rankLocations(
+      [
+        loc({ filePath: "lib/utils.ts" }),
+        loc({ filePath: "café.ts" }),
+      ],
+      {
+        sourceFilePath: "src/main.ts",
+        changedFiles,
+        isTestFile: false,
+      },
+    );
+    expect(result.references[0].filePath).toBe("café.ts");
+  });
+
   test("definitions rank above references in same tier", () => {
     const locations = [
       loc({ filePath: "src/a.ts", kind: "reference" }),
@@ -236,6 +263,51 @@ describe("rankLocations", () => {
     });
     expect(result.definitions).toHaveLength(1);
     expect(result.references).toHaveLength(1);
+  });
+
+  describe("keepDefinitions", () => {
+    const context = { sourceFilePath: "src/main.ts", changedFiles: [], isTestFile: false, keepDefinitions: true };
+    const uses = (n: number) =>
+      Array.from({ length: n }, (_, i) => loc({ filePath: "src/main.ts", line: i + 1 }));
+    const def = (filePath: string, line = 1) =>
+      loc({ filePath, line, kind: "definition", confidence: "likely" });
+    const defs = (n: number, dir = "lib") => Array.from({ length: n }, (_, i) => def(`${dir}/d${i}.ts`));
+    const paths = (locations: CodeNavLocation[]) => locations.map((l) => l.filePath);
+
+    for (const [found, kept] of [[0, 0], [1, 1], [5, 5], [6, 5]]) {
+      test(`50 uses, ${found} definition(s) elsewhere: keeps ${kept}`, () => {
+        for (const locations of [[...uses(50), ...defs(found)], [...defs(found), ...uses(50)]]) {
+          const result = rankLocations(locations, context);
+          expect(paths(result.definitions)).toEqual(paths(defs(kept)));
+          expect(result.references.map((l) => l.line)).toEqual(uses(50 - kept).map((l) => l.line));
+          expect(result.capped).toBe(found > 0);
+        }
+      });
+    }
+
+    test("the origin's own comes first and does not hide the others", () => {
+      const result = rankLocations([...uses(50), ...defs(1), def("src/main.ts", 99)], context);
+      expect(paths(result.definitions)).toEqual(["src/main.ts", "lib/d0.ts"]);
+    });
+
+    test("many in the origin leave room for references", () => {
+      const own = Array.from({ length: 60 }, (_, i) => def("src/main.ts", 100 + i));
+      const result = rankLocations([...uses(50), ...own], context);
+      expect(result.definitions.map((l) => l.line)).toEqual([100, 101, 102, 103, 104]);
+      expect(result.references).toHaveLength(45);
+    });
+
+    test("stays within a cap smaller than the room", () => {
+      const result = rankLocations([...uses(50), ...defs(8)], context, 3);
+      expect(result.definitions).toHaveLength(3);
+      expect(result.references).toHaveLength(0);
+    });
+
+    test("off: the ranking alone decides", () => {
+      const result = rankLocations([...uses(50), ...defs(8)], { ...context, keepDefinitions: false });
+      expect(result.definitions).toEqual([]);
+      expect(result.references).toHaveLength(50);
+    });
   });
 
   test("test files demoted when source is not a test", () => {
@@ -345,6 +417,20 @@ describe("buildRgArgs", () => {
   });
 });
 
+describe("normalizeRgPath", () => {
+  test("converts Windows rg paths to forward slashes without the leading .\\", () => {
+    expect(normalizeRgPath(".\\src\\definition.ts", "win32")).toBe("src/definition.ts");
+  });
+
+  test("leaves backslashes alone on other platforms", () => {
+    expect(normalizeRgPath("./src/a\\b.ts", "linux")).toBe("src/a\\b.ts");
+  });
+
+  test("still strips a leading ./", () => {
+    expect(normalizeRgPath("./src/a.ts", "win32")).toBe("src/a.ts");
+  });
+});
+
 // ---------------------------------------------------------------------------
 // parseRgJsonOutput
 // ---------------------------------------------------------------------------
@@ -412,6 +498,82 @@ describe("parseRgJsonOutput", () => {
     const line = JSON.stringify({ type: "begin", data: { path: { text: "a.ts" } } });
     const result = parseRgJsonOutput(line, "x");
     expect(result).toHaveLength(0);
+  });
+
+  // Both platforms are named, so the Windows rows run on every CI host.
+  for (const [platform, printed, origin] of [
+    ["win32", ".\\src\\pay\\charge.js", "src/pay/charge.js"],
+    ["win32", "./src/pay/charge.js", "src/pay/charge.js"],
+    ["linux", "./src/pay/charge.js", "src/pay/charge.js"],
+    ["linux", "./src/pay\\charge.js", "src/pay\\charge.js"],
+  ]) {
+    test(`keeps the origin file past the cap when rg prints ${printed} on ${platform}`, () => {
+      const row = (text: string, line_number: number) =>
+        JSON.stringify({
+          type: "match",
+          data: {
+            path: { text },
+            lines: { text: "  charge(total);\n" },
+            line_number,
+            submatches: [{ start: 2, end: 8, match: { text: "charge" } }],
+          },
+        });
+      const separator = printed.startsWith("./") ? "/" : "\\";
+      const others = Array.from({ length: 600 }, (_, i) =>
+        row([".", "other", `f${i}.js`].join(separator), 1),
+      );
+      const stdout = [...others, row(printed, 7), row(printed, 9)].join("\n");
+
+      const result = parseRgJsonOutput(stdout, "charge", "javascript", origin, platform);
+      expect(result).toHaveLength(500);
+      expect(result.slice(0, 2).map((loc) => [loc.filePath, loc.line])).toEqual([
+        [origin, 7],
+        [origin, 9],
+      ]);
+      expect(result[2].filePath).toBe("other/f0.js");
+    });
+  }
+
+  // Line 5 names the origin with forward slashes, so it is parsed here with or
+  // without the backslash form; lines 3 and 4 only with it.
+  test("a row that is not valid UTF-8 past the cap leaves the rest of the search on Windows", () => {
+    const row = (path: object, lines: object, line_number: number) =>
+      JSON.stringify({
+        type: "match",
+        data: { path, lines, line_number, submatches: [{ start: 2, end: 8 }] },
+      });
+    const text = { text: "  charge(total);\n" };
+    const others = Array.from({ length: 600 }, (_, i) => row({ text: `.\\other\\f${i}.js` }, text, 1));
+    const origin = [
+      // `// café` in Latin-1, as rg reports it.
+      row({ text: ".\\src\\pay.js" }, { bytes: "Ly8gY2Fm6Qo=" }, 3),
+      row({ text: ".\\src\\pay.js" }, text, 4),
+      row({ bytes: "LlxzcmNccGF56S5qcw==" }, { text: "// ./src/pay.js charge\n" }, 5),
+      row({ text: ".\\src\\pay.js" }, text, 6),
+    ];
+    const result = parseRgJsonOutput([...others, ...origin].join("\n"), "charge", "javascript", "src/pay.js", "win32");
+    expect(result).toHaveLength(500);
+    expect(result.filter((loc) => loc.filePath === "src/pay.js").map((loc) => loc.line)).toEqual([4, 6]);
+  });
+
+  test("a line or path that is not valid UTF-8 leaves the other matches", () => {
+    const row = (path: object, lines: object, line_number: number) =>
+      JSON.stringify({
+        type: "match",
+        data: { path, lines, line_number, submatches: [{ start: 9, end: 15 }] },
+      });
+    const stdout = [
+      // `function charge() {} // café` in Latin-1, as rg reports it.
+      row({ text: "./legacy.js" }, { bytes: "ZnVuY3Rpb24gY2hhcmdlKCkge30gLy8gY2Fm6Qo=" }, 1),
+      row({ text: "./src/pay.js" }, { text: "export function charge() {\n" }, 42),
+      // A file name that is not valid UTF-8.
+      row({ bytes: "Zm9v6S5qcw==" }, { text: "function charge() {}\n" }, 3),
+    ].join("\n");
+    const result = parseRgJsonOutput(stdout, "charge", "javascript");
+    expect(result.map((loc) => [loc.filePath, loc.line, loc.kind, loc.snippet])).toEqual([
+      ["legacy.js", 1, "definition", "function charge() {} // caf�"],
+      ["src/pay.js", 42, "definition", "export function charge() {"],
+    ]);
   });
 
   test("truncates long snippets", () => {
@@ -502,6 +664,28 @@ rename to src/newName.ts`;
     expect(result).toContain("src/newName.ts");
   });
 
+  test.each([
+    ['diff --git a/cafe.ts "b/caf\\303\\251.ts"', "cafe.ts", '"caf\\303\\251.ts"', ["cafe.ts", "café.ts"]],
+    ['diff --git "a/caf\\303\\251.ts" b/cafe menu.ts', '"caf\\303\\251.ts"', "cafe menu.ts", ["café.ts", "cafe menu.ts"]],
+  ])("extracts both paths for a rename with one quoted side: %s", (header, from, to, paths) => {
+    const patch = [header, "similarity index 100%", `rename from ${from}`, `rename to ${to}`].join("\n");
+
+    expect(extractChangedFiles(patch)).toEqual(paths);
+  });
+
+  test("reads a modified file whose name holds ' b/' as one path", () => {
+    const patch = ["diff --git a/x b/y.ts b/x b/y.ts", "--- a/x b/y.ts", "+++ b/x b/y.ts", "@@ -1 +1 @@"].join("\n");
+
+    expect(extractChangedFiles(patch)).toEqual(["x b/y.ts"]);
+  });
+
+  test("reads a CRLF header's paths without the trailing CR", () => {
+    const CR = String.fromCharCode(13);
+    const patch = [`diff --git a/src/old.ts b/src/new.ts${CR}`, `index 1111111..2222222 100644${CR}`, "@@ -1 +1 @@"].join("\n");
+
+    expect(extractChangedFiles(patch)).toEqual(["src/old.ts", "src/new.ts"]);
+  });
+
   test("deduplicates when paths are the same", () => {
     const patch = `diff --git a/src/server.ts b/src/server.ts
 --- a/src/server.ts
@@ -517,6 +701,20 @@ rename to src/newName.ts`;
 
   test("returns empty for empty string", () => {
     expect(extractChangedFiles("")).toEqual([]);
+  });
+
+  // Git quotes non-ASCII path bytes by default (core.quotePath), so an accented
+  // renamed file arrives as octal escapes on BOTH sides of the header.
+  test("decodes the C-quoted paths git writes for non-ASCII names", () => {
+    const patch = `diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251-renamed.ts"
+similarity index 100%
+rename from "caf\\303\\251.ts"
+rename to "caf\\303\\251-renamed.ts"`;
+
+    expect(extractChangedFiles(patch)).toEqual([
+      "café.ts",
+      "café-renamed.ts",
+    ]);
   });
 });
 
@@ -847,6 +1045,26 @@ const HOVER_REQUEST = {
 };
 
 describe("resolveCodeNavHover", () => {
+  for (const originFirst of [false, true]) {
+    test(`keeps the hovered file when repository matches exceed the parse cap (origin first: ${originFirst})`, async () => {
+      resetRgCache();
+      const origin = rgMatch("./src/pay.js", 2, "function charge(amount) {", 9);
+      const others = Array.from({ length: 600 }, (_, i) =>
+        rgMatch(`./other/f${i}.js`, 1, "function charge(amount) {", 9),
+      );
+      const stdout = (originFirst ? [origin, ...others] : [...others, origin]).join("\n");
+      const runtime = stubRuntime(stdout);
+
+      const hover = await resolveCodeNavHover(runtime, HOVER_REQUEST, "/repo", []);
+      expect(hover.definition?.filePath).toBe("src/pay.js");
+      expect(hover.definition?.line).toBe(2);
+      expect(hover.capped).toBe(true);
+      const resolved = await resolveCodeNav(runtime, HOVER_REQUEST, "/repo", []);
+      expect(resolved.definitions[0]?.filePath).toBe("src/pay.js");
+      expect(resolved.definitions.length + resolved.references.length).toBe(50);
+    });
+  }
+
   test("enriches the top definition from the file the runtime reads", async () => {
     resetRgCache();
     const source = [
@@ -962,5 +1180,468 @@ describe("resolveCodeNavHover", () => {
     expect(result.references).toEqual([]);
     expect(result.referenceCount).toBe(0);
     resetRgCache();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Directory exclusions (#1558)
+// ---------------------------------------------------------------------------
+
+describe("buildRgArgs directory exclusions (#1558)", () => {
+  test("always-ignored names are excluded at any depth (unanchored glob)", () => {
+    const args = buildRgArgs("x");
+    expect(args).toContain("!node_modules");
+    expect(args).not.toContain("!/node_modules");
+  });
+
+  test("ambiguous names are excluded only at the search root (anchored glob)", () => {
+    const args = buildRgArgs("x");
+    for (const dir of ["vendor", "target", "build", "dist", "coverage"]) {
+      expect(args).toContain(`!/${dir}`);
+      expect(args).not.toContain(`!${dir}`);
+    }
+  });
+
+  // The anchored glob only ever prunes the SEARCH ROOT, so an origin in a
+  // first-party `…/vendor/app/` package needs nothing lifted — and lifting it
+  // handed that request the real root `vendor/` tree back (#1559 follow-up).
+  test("a deep same-named package does not lift the root-only exclusion", () => {
+    const args = buildRgArgs(
+      "fetchContent",
+      "java",
+      "src/main/java/com/example/vendor/app/ExampleService.java",
+    );
+    expect(args).toContain("!/vendor");
+    expect(args).toContain("!node_modules");
+    expect(args).toContain("!/target");
+  });
+
+  test("an origin that really lives under the root directory lifts it", () => {
+    const args = buildRgArgs("fetchContent", "java", "vendor/third_party/Vendored.java");
+    expect(args).not.toContain("!/vendor");
+    // Only that one name: the other root-only exclusions stand.
+    expect(args).toContain("!/target");
+    expect(args).toContain("!node_modules");
+  });
+
+  test("the origin-file rule also lifts an always-ignored segment", () => {
+    const args = buildRgArgs("x", undefined, "packages/node_modules/dep/index.js");
+    expect(args).not.toContain("!node_modules");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Real-ripgrep exclusion behavior (#1558)
+// ---------------------------------------------------------------------------
+
+const RG_PATH = Bun.which("rg");
+const describeRg = RG_PATH ? describe : describe.skip;
+
+describeRg("resolveCodeNav against real ripgrep (#1558)", () => {
+  const realRuntime: CodeNavRuntime = {
+    async runCommand(command, args, options) {
+      const proc = Bun.spawn([command, ...args], {
+        cwd: options?.cwd,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      return { stdout, stderr, exitCode: await proc.exited };
+    },
+  };
+
+  let root = "";
+
+  const javaSource = (className: string) =>
+    [
+      `public class ${className} {`,
+      `    public String fetchContent() { return "example"; }`,
+      "}",
+      "",
+    ].join("\n");
+
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), "plannotator-code-nav-"));
+    // First-party Java package whose path contains a `vendor` segment.
+    await Bun.write(
+      `${root}/src/main/java/com/example/vendor/app/ExampleService.java`,
+      javaSource("ExampleService"),
+    );
+    // Genuine third-party tree at the repo root.
+    await Bun.write(
+      `${root}/vendor/third_party/Vendored.java`,
+      javaSource("Vendored"),
+    );
+    // Dependency output nested below the root.
+    await Bun.write(
+      `${root}/src/app/node_modules/dep/Dep.java`,
+      javaSource("Dep"),
+    );
+    // A neutral first-party file, the third of the QA repro's three.
+    await Bun.write(`${root}/src/other/Other.java`, javaSource("Other"));
+  });
+
+  afterAll(async () => {
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  const resolve = (filePath: string) => {
+    resetRgCache();
+    return resolveCodeNav(
+      realRuntime,
+      {
+        symbol: "fetchContent",
+        filePath,
+        line: 1,
+        charStart: 0,
+        side: "new",
+        language: "java",
+      },
+      root,
+      [],
+    );
+  };
+
+  const paths = (result: Awaited<ReturnType<typeof resolve>>) =>
+    [...result.definitions, ...result.references].map((l) => l.filePath);
+
+  test("finds a symbol in a Java package containing a `vendor` segment", async () => {
+    const found = paths(await resolve("src/main/java/com/example/Caller.java"));
+    expect(
+      found.some((p) => p.includes("com/example/vendor/app/ExampleService.java")),
+    ).toBe(true);
+  });
+
+  test("a root-level vendor/ directory is still excluded", async () => {
+    const found = paths(await resolve("src/main/java/com/example/Caller.java"));
+    expect(found.some((p) => p.includes("vendor/third_party/"))).toBe(false);
+  });
+
+  test("node_modules is excluded at any depth", async () => {
+    const found = paths(await resolve("src/main/java/com/example/Caller.java"));
+    expect(found.some((p) => p.includes("node_modules"))).toBe(false);
+  });
+
+  test("a request from inside an excluded segment can find its own siblings", async () => {
+    const found = paths(await resolve("src/app/node_modules/dep/Caller.java"));
+    expect(found.some((p) => p.includes("node_modules/dep/Dep.java"))).toBe(true);
+  });
+
+  // The QA repro (#1559 follow-up): three files define the same symbol — a
+  // first-party package whose path contains `vendor`, the repo-root `vendor/`
+  // tree, and a neutral file. From the package origin the ROOT match was
+  // returned, because the origin-file rule lifted the anchored glob.
+  test("a first-party `vendor` package does not un-exclude the root vendor tree", async () => {
+    const found = paths(await resolve("src/main/java/com/example/vendor/app/ExampleService.java"));
+    expect(found.some((p) => p.includes("com/example/vendor/app/ExampleService.java"))).toBe(true);
+    expect(found.some((p) => p.includes("src/other/"))).toBe(true);
+    expect(found.some((p) => p.includes("vendor/third_party/"))).toBe(false);
+  });
+
+  test("a file that really lives under root vendor/ still finds its own siblings", async () => {
+    const found = paths(await resolve("vendor/third_party/Caller.java"));
+    expect(found.some((p) => p.includes("vendor/third_party/Vendored.java"))).toBe(true);
+    // The exemption is that directory only: node_modules stays excluded.
+    expect(found.some((p) => p.includes("node_modules"))).toBe(false);
+  });
+
+  for (const [filePath, expected] of [
+    ["src/late.ts", ["src/late.ts:61", "lib/other.ts:1", "lib/late.ts:61"]],
+    ["src/none.ts", ["lib/other.ts:1", "lib/late.ts:61", "src/late.ts:61"]],
+  ] as [string, string[]][]) {
+    test(`60 uses come first in ${filePath}: every definition is found`, async () => {
+      const uses = "chargeCard(1);\n".repeat(60);
+      const declaration = "export function chargeCard(n: number) {}\n";
+      await Bun.write(`${root}/src/late.ts`, uses + declaration);
+      await Bun.write(`${root}/src/none.ts`, uses);
+      await Bun.write(`${root}/lib/late.ts`, uses + declaration);
+      await Bun.write(`${root}/lib/other.ts`, declaration);
+      resetRgCache();
+      const request = { symbol: "chargeCard", filePath, line: 1, charStart: 0, side: "new" as const, language: "typescript" };
+      const result = await resolveCodeNav(realRuntime, request, root, []);
+      // rg's order between files is not fixed; only the origin's own place is.
+      const answer = result.definitions.map((l) => `${l.filePath}:${l.line}`);
+      expect(answer.toSorted()).toEqual(expected.toSorted());
+      if (filePath === "src/late.ts") expect(answer[0]).toBe("src/late.ts:61");
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// A file that uses the symbol more often than the response holds
+// ---------------------------------------------------------------------------
+
+describe("resolveCodeNav from a file full of uses", () => {
+  const row = (path: string, line: number, text: string) => rgMatch(path, line, text, 0);
+  const uses = (n: number, path = "./src/pay.js") =>
+    Array.from({ length: n }, (_, i) => row(path, i + 1, "charge(1);"));
+  const defs = (n: number) =>
+    Array.from({ length: n }, (_, i) => row(`./lib/d${i}.js`, 1, "export function charge() {"));
+  const own = (line: number) => row("./src/pay.js", line, "function charge(n) {");
+
+  type Second = { rows?: string[]; exitCode?: number };
+
+  /** `second` answers the search of the cut-off files; without it, that search throws. */
+  async function resolve(
+    first: string[],
+    second?: Second,
+    options: { exitCode?: number; timeoutMs?: number; tookMs?: number; symbol?: string; language?: string; origin?: string; line?: number } = {},
+  ) {
+    resetRgCache();
+    const calls: { args: string[]; timeoutMs?: number }[] = [];
+    const runtime: CodeNavRuntime = {
+      async runCommand(_command, args, runOptions) {
+        if (args[0] === "--version") return { stdout: "rg 14", stderr: "", exitCode: 0 };
+        calls.push({ args, timeoutMs: runOptions?.timeoutMs });
+        if (calls.length === 1) {
+          if (options.tookMs) await Bun.sleep(options.tookMs);
+          return { stdout: first.join("\n"), stderr: "", exitCode: options.exitCode ?? 0 };
+        }
+        if (!second) throw new Error("second search failed");
+        return { stdout: (second.rows ?? []).join("\n"), stderr: "", exitCode: second.exitCode ?? 0 };
+      },
+    };
+    const request = {
+      ...HOVER_REQUEST,
+      filePath: options.origin ?? HOVER_REQUEST.filePath,
+      line: options.line ?? HOVER_REQUEST.line,
+      symbol: options.symbol ?? "charge",
+      language: options.language ?? HOVER_REQUEST.language,
+    };
+    const result = await resolveCodeNav(
+      runtime,
+      request,
+      "/repo",
+      [],
+      options.timeoutMs === undefined ? undefined : { timeoutMs: options.timeoutMs },
+    );
+    const places = (locations: CodeNavLocation[]) => locations.map((l) => `${l.filePath}:${l.line}`);
+    return { calls, definitions: places(result.definitions), references: places(result.references) };
+  }
+
+  test("the one definition elsewhere is found", async () => {
+    const { calls, definitions, references } = await resolve([...uses(50), ...defs(1)], { rows: uses(60).toReversed() });
+    expect(definitions).toEqual(["lib/d0.js:1"]);
+    // The references are the first search's.
+    expect(references).toEqual(Array.from({ length: 49 }, (_, i) => `src/pay.js:${i + 1}`));
+    expect(calls).toHaveLength(2);
+    expect(calls[1].args[calls[1].args.indexOf("--max-count") + 1]).toBe("500");
+    expect(calls[1].args).toContain("--word-regexp");
+    expect(calls[1].args.slice(-3)).toEqual(["--", "charge", "./src/pay.js"]);
+  });
+
+  // One use fewer, a definition within the limit, or none cut off: today's answer, from one search.
+  test("under rg's per-file limit nothing changes", async () => {
+    const { calls, definitions } = await resolve([...uses(49), ...defs(2)]);
+    expect(calls).toHaveLength(1);
+    expect(definitions).toEqual(["lib/d0.js:1"]);
+  });
+
+  test("a definition of its own within the limit changes nothing", async () => {
+    const { calls, definitions } = await resolve([...uses(49), own(50), ...defs(1)]);
+    expect(calls).toHaveLength(1);
+    expect(definitions).toEqual(["src/pay.js:50"]);
+  });
+
+  test("another file at the limit changes nothing by itself", async () => {
+    const { calls } = await resolve([...uses(1), ...uses(50, "./lib/busy.js"), ...defs(1)]);
+    expect(calls).toHaveLength(1);
+  });
+
+  test("a definition of its own below the limit is found, next to the one elsewhere", async () => {
+    const { definitions } = await resolve([...uses(50), ...defs(1)], { rows: [...uses(60), own(900)] });
+    expect(definitions).toEqual(["src/pay.js:900", "lib/d0.js:1"]);
+  });
+
+  test("a definition below the limit of another file is found too", async () => {
+    const busy = uses(50, "./lib/busy.js");
+    const declared = row("./lib/busy.js", 51, "export function charge(n) {");
+    const { calls, definitions } = await resolve([...uses(50), ...busy, ...defs(1)], {
+      rows: [...uses(60), ...busy, declared],
+    });
+    expect(calls[1].args.slice(-2)).toEqual(["./src/pay.js", "./lib/busy.js"]);
+    expect(definitions).toEqual(["lib/busy.js:51", "lib/d0.js:1"]);
+  });
+
+  test("a file at the limit with a definition in sight is not searched again", async () => {
+    const busy = [...uses(49, "./lib/busy.js"), row("./lib/busy.js", 50, "function charge() {")];
+    const { calls } = await resolve([...uses(50), ...busy], { rows: uses(60) });
+    expect(calls[1].args.slice(-2)).toEqual(["charge", "./src/pay.js"]);
+  });
+
+  test("a line that is not valid UTF-8 in the second search still finds the definition", async () => {
+    const bytes = JSON.stringify({
+      type: "match",
+      data: { path: { text: "./src/pay.js" }, lines: { bytes: "6Q==" }, line_number: 1, submatches: [] },
+    });
+    const { definitions } = await resolve([...uses(50), ...defs(1)], { rows: [bytes, ...uses(60), own(900)] });
+    expect(definitions).toEqual(["src/pay.js:900", "lib/d0.js:1"]);
+  });
+
+  for (const [label, second] of [
+    ["fails", undefined],
+    ["is killed", { rows: uses(60), exitCode: 143 }],
+    ["has as many rows as we parse", { rows: [...uses(499), own(900)] }],
+  ] as [string, Second | undefined][]) {
+    test(`when the second search ${label}, nothing changes`, async () => {
+      const { calls, definitions } = await resolve([...uses(50), ...defs(2)], second);
+      expect(calls).toHaveLength(2);
+      expect(definitions).toEqual([]);
+    });
+  }
+
+  test("one row short of that, the second search counts", async () => {
+    const { definitions } = await resolve([...uses(50), ...defs(1)], { rows: [...uses(498), own(900)] });
+    expect(definitions).toEqual(["src/pay.js:900", "lib/d0.js:1"]);
+  });
+
+  test("a first search that was killed changes nothing", async () => {
+    const { calls, definitions } = await resolve([...uses(50), ...defs(2)], { rows: uses(60) }, { exitCode: 143 });
+    expect(calls).toHaveLength(1);
+    expect(definitions).toEqual([]);
+  });
+
+  // Rows under an excluded directory are dropped later, and still count as matches seen.
+  const excluded = (n: number) => Array.from({ length: n }, (_, i) => row(`./dist/f${i}.js`, 1, "charge(2);"));
+  for (const [total, found] of [[499, ["lib/d0.js:1"]], [500, []]] as [number, string[]][]) {
+    test(`${total} matches in the first search: ${found.length} definition`, async () => {
+      const rows = [...uses(50), ...defs(1), ...excluded(total - 51)];
+      const { definitions } = await resolve(rows, { rows: uses(60) });
+      expect(definitions).toEqual(found);
+    });
+  }
+
+  // [where the definition is, its line, the file that asks, found]
+  for (const [path, text, origin, found] of [
+    ["./lib/a.test.js", "export function charge() {", "src/pay.js", false],
+    ["./lib/a.test.js", "export function charge() {", "src/pay.test.js", false],
+    ["./test/helpers.js", "export function charge() {", "src/pay.test.js", true],
+    ["./lib/a.js", "  const charge = make();", "src/pay.js", false],
+    ["./lib/a.js", "\tlet charge = make();", "src/pay.js", false],
+    ["./lib/a.js", "const charge = make();", "src/pay.js", true],
+    ["./lib/a.js", "  export const charge = make();", "src/pay.js", true],
+    ["./lib/a.js", "  function charge() {", "src/pay.js", true],
+    ["./lib/a.test.js", "  const charge = make();", "src/pay.test.js", false],
+    ["./src/pay.js", "  const charge = make();", "src/pay.js", false],
+    ["./src/pay.js", "function charge() {", "src/pay.js", true],
+    ["./lib/a.js", "  exported; const charge = make();", "src/pay.js", false],
+    ["./lib/a.js", "// see function charge in pay.js", "src/pay.js", false],
+    ["./lib/a.js", "  /* function charge */", "src/pay.js", false],
+    ["./lib/a.js", " * The function charge takes money", "src/pay.js", false],
+    ["./lib/a.py", "# the class charge belongs to", "src/pay.js", false],
+    ["./src/pay.js", "// see function charge below", "src/pay.js", false],
+    ["./lib/a.rs", "#[derive(Debug)] pub struct charge;", "src/pay.js", true],
+    ["./lib/a.js", "export function charge() {} // ours", "src/pay.js", true],
+  ] as [string, string, string, boolean][]) {
+    test(`${JSON.stringify(text)} in ${path}, asked from ${origin}: ${found ? "found" : "not offered"}`, async () => {
+      const rows = uses(50, `./${origin}`);
+      const declared = row(path, 900, text);
+      const here = path === `./${origin}`;
+      const alone = await resolve(here ? rows : [...rows, declared], { rows: here ? [...rows, declared] : rows }, { origin });
+      expect(alone.definitions).toEqual(found ? [`${path.slice(2)}:900`] : []);
+
+      // Next to one that can be meant it is listed, so neither passes for the only one.
+      const both = await resolve(
+        [...rows, ...(here ? [] : [declared]), ...defs(1)],
+        { rows: here ? [...rows, declared] : rows },
+        { origin },
+      );
+      expect(both.definitions.toSorted()).toEqual(["lib/d0.js:1", `${path.slice(2)}:900`].toSorted());
+    });
+  }
+
+  test("a local further up the same file can be the one meant", async () => {
+    const rows = uses(50);
+    const local = row("./src/pay.js", 900, "  const charge = make();");
+    const above = await resolve(rows, { rows: [...rows, local] }, { line: 950 });
+    expect(above.definitions).toEqual(["src/pay.js:900"]);
+  });
+
+  test("the second search gets only the time the first left", async () => {
+    const { calls } = await resolve([...uses(50), ...defs(1)], { rows: uses(60) }, { timeoutMs: 2000, tookMs: 200 });
+    expect(calls[0].timeoutMs).toBe(2000);
+    expect(calls[1].timeoutMs).toBeGreaterThan(0);
+    expect(calls[1].timeoutMs).toBeLessThanOrEqual(1900);
+  });
+
+  test("no time at all is not the same as no limit", async () => {
+    const { calls } = await resolve([...uses(50), ...defs(1)], { rows: uses(60) }, { timeoutMs: 0 });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("which lines are locals depends on the language", async () => {
+    const go = [...uses(50), row("./lib/a.go", 1, "\tvar charge int")];
+    expect((await resolve(go, { rows: uses(60) }, { language: "go" })).definitions).toEqual([]);
+  });
+
+  test("no second search once the first has used up the time", async () => {
+    const { calls, definitions } = await resolve([...uses(50), ...defs(1)], { rows: uses(60) }, { timeoutMs: 10, tookMs: 60 });
+    expect(calls).toHaveLength(1);
+    expect(definitions).toEqual([]);
+  });
+
+  test("the second search escapes the symbol and reads the language", async () => {
+    const go = (line: number, text: string) => row("./src/pay.js", line, text);
+    const { calls, definitions } = await resolve(
+      Array.from({ length: 50 }, (_, i) => go(i + 1, "p.Charge(1)")),
+      { rows: [go(900, "func (p *Pay) Charge(n int) {")] },
+      { symbol: "Charge", language: "go" },
+    );
+    expect(definitions).toEqual(["src/pay.js:900"]);
+    expect(calls[1].args).toContain("Charge");
+    const dollar = await resolve(Array.from({ length: 50 }, (_, i) => go(i + 1, "$el(1)")), { rows: [] }, { symbol: "$el" });
+    expect(dollar.calls[1].args).toContain("\\$el");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Origin-file exemption is per directory INSTANCE (#1559 follow-up)
+// ---------------------------------------------------------------------------
+
+/**
+ * The exemption exists so a symbol in a changed file finds its own siblings
+ * even under a directory whose NAME looks like tool output. Lifting the glob
+ * lifted it tree-wide, so a request from a first-party `…/vendor/app/` package
+ * also returned the repo-root `vendor/` third-party tree. The rule is now: a
+ * match under an excluded directory is kept only when that same directory is
+ * an ancestor of the origin file.
+ */
+describe("isCodeNavPathAllowed", () => {
+  const DEEP_ORIGIN = "src/main/java/com/example/vendor/app/Widget.java";
+
+  test("the root-level excluded tree stays excluded for a deep same-named package", () => {
+    expect(isCodeNavPathAllowed("vendor/RootVendorFile.java", DEEP_ORIGIN)).toBe(false);
+    // …while the origin's own package is untouched (it was never pruned).
+    expect(isCodeNavPathAllowed("src/main/java/com/example/vendor/app/Other.java", DEEP_ORIGIN)).toBe(true);
+    expect(isCodeNavPathAllowed("src/other/Other.java", DEEP_ORIGIN)).toBe(true);
+  });
+
+  test("a file that really lives under the root directory keeps its siblings", () => {
+    const origin = "vendor/RootVendorFile.java";
+    expect(isCodeNavPathAllowed("vendor/Sibling.java", origin)).toBe(true);
+    expect(isCodeNavPathAllowed("vendor/nested/Deep.java", origin)).toBe(true);
+    // A DIFFERENT excluded root is still excluded for it.
+    expect(isCodeNavPathAllowed("dist/Built.java", origin)).toBe(false);
+  });
+
+  test("always-ignored names are per instance too", () => {
+    const origin = "packages/app/node_modules/dep/index.js";
+    expect(isCodeNavPathAllowed("packages/app/node_modules/dep/other.js", origin)).toBe(true);
+    expect(isCodeNavPathAllowed("packages/lib/node_modules/dep/index.js", origin)).toBe(false);
+    expect(isCodeNavPathAllowed("node_modules/dep/index.js", origin)).toBe(false);
+  });
+
+  test("with no origin, and for ordinary paths, the plain rules apply", () => {
+    expect(isCodeNavPathAllowed("vendor/x.java")).toBe(false);
+    expect(isCodeNavPathAllowed("src/x.java")).toBe(true);
+    // A nested `vendor/` is not root-level, so the anchored rule leaves it.
+    expect(isCodeNavPathAllowed("src/vendor/x.java")).toBe(true);
+    // A FILE named like an excluded directory is a file, not a directory.
+    expect(isCodeNavPathAllowed("src/vendor")).toBe(true);
+    expect(isCodeNavPathAllowed("./vendor/x.java")).toBe(false);
+    expect(isCodeNavPathAllowed("vendor\\x.java")).toBe(false);
   });
 });

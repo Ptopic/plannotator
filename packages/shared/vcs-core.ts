@@ -1,16 +1,23 @@
 import {
   type DiffResult,
+  type DiffSide,
   type DiffType,
+  type FileBytesRead,
   type GitContext,
   type GitDiffOptions,
+  type RepoFileListing,
   type ReviewGitRuntime,
   detectRemoteDefaultBranch,
+  listGitFilesForDiff,
+  getFileBytesForDiff as getGitFileBytesForDiff,
   getCurrentUpstreamBranch,
   getFileContentsForDiff as getGitFileContentsForDiff,
   getGitContext,
   getGitDiffFingerprint,
   getGitSnapshotMaterializationPatch,
   gitAddFile,
+  isP4DiffType,
+  parseJjCommitDiffType,
   gitResetFile,
   parseWorktreeDiffType,
   runGitDiff,
@@ -19,14 +26,17 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { rmSync } from "node:fs";
+import { hasPatchLine, splitPatchFiles } from "@plannotator/core/diff-paths";
 import {
   type ReviewJjRuntime,
   detectJjWorkspace,
   getJjContext,
   getJjSnapshotRevsets,
   getJjDiffFingerprint,
+  getJjFileBytesForDiff,
   getJjFileContentsForDiff,
   isJjSnapshotDiffType,
+  listJjFilesForDiff,
   resolveJjSnapshotEndpoint,
   runJjDiff,
 } from "./jj-core";
@@ -35,7 +45,9 @@ import {
   detectGitButlerWorkspace,
   getGitButlerContext,
   getGitButlerDiffFingerprint,
+  getGitButlerFileBytesForDiff,
   getGitButlerFileContentsForDiff,
+  listGitButlerFilesForDiff,
   parseGitButlerDiffType,
   runGitButlerDiff,
 } from "./gitbutler-core";
@@ -51,9 +63,11 @@ export type {
 
 export {
   JJ_TRUNK_REVSET,
+  jjCommitRevset,
   jjCompareTargetRevset,
   jjLineBaseRevset,
   parseCommitDiffType,
+  parseJjCommitDiffType,
   parseRemoteBookmark,
   parseWorktreeDiffType,
   validateFilePath,
@@ -74,6 +88,20 @@ export interface VcsProvider {
     oldPath?: string,
     cwd?: string,
   ): Promise<{ oldContent: string | null; newContent: string | null }>;
+  /** One side of a changed file as raw bytes (code-review image preview).
+   * Providers without it (e.g. p4) report the preview unavailable. */
+  getFileBytes?(
+    diffType: DiffType,
+    defaultBranch: string,
+    filePath: string,
+    oldPath: string | undefined,
+    side: DiffSide,
+    maxBytes: number,
+    cwd?: string,
+  ): Promise<FileBytesRead>;
+  /** Every file of the repository at the diff's new side (the review tree's
+   * All files). Providers without it (e.g. p4) offer no All files. */
+  listFiles?(diffType: DiffType, defaultBranch: string, cwd?: string): Promise<RepoFileListing | null>;
   /** Cheap staleness fingerprint for a diff (see review-core/jj-core). Providers
    * without an implementation (e.g. p4) are treated as always-fresh. */
   getDiffFingerprint?(
@@ -129,6 +157,17 @@ export interface VcsApi {
     oldPath?: string,
     cwd?: string,
   ): Promise<{ oldContent: string | null; newContent: string | null }>;
+  getVcsFileBytesForDiff(
+    diffType: DiffType,
+    defaultBranch: string,
+    filePath: string,
+    oldPath: string | undefined,
+    side: DiffSide,
+    maxBytes: number,
+    cwd?: string,
+  ): Promise<FileBytesRead>;
+  /** The repository at the diff's new side; null when the provider cannot list it. */
+  listVcsFiles(diffType: DiffType, defaultBranch: string, cwd?: string): Promise<RepoFileListing | null>;
   /** Best-effort staleness fingerprint for the given diff parameters. `null`
    * means "cannot fingerprint" and must be treated as always-fresh. */
   getVcsDiffFingerprint(
@@ -158,6 +197,7 @@ export interface PrepareLocalReviewDiffOptions {
 }
 
 export interface PreparedLocalReviewDiff {
+  fileIdentities?: Record<string, string>;
   gitContext: GitContext;
   diffType: DiffType;
   base: string;
@@ -168,7 +208,10 @@ export interface PreparedLocalReviewDiff {
   fingerprint?: string;
 }
 
-const GIT_DIFF_TYPES = new Set(["since-base", "local-vs-remote", "uncommitted", "staged", "unstaged", "last-commit", "branch", "merge-base", "all"]);
+// Exported so review-args can pin REVIEW_OPEN_DIFF_TYPES (the flat ids
+// `review --diff-type` accepts) against it — a git diff type added to one set
+// and not the other would make a valid mode unreachable from the CLI.
+export const GIT_DIFF_TYPES = new Set(["since-base", "local-vs-remote", "uncommitted", "staged", "unstaged", "last-commit", "branch", "merge-base", "all"]);
 const JJ_DIFF_TYPES = new Set(["jj-current", "jj-last", "jj-line", "jj-evolog", "jj-all"]);
 
 function selectNearestProvider(
@@ -250,6 +293,14 @@ export function createGitProvider(runtime: ReviewGitRuntime): VcsProvider {
       return getGitFileContentsForDiff(runtime, diffType, defaultBranch, filePath, oldPath, cwd);
     },
 
+    getFileBytes(diffType, defaultBranch, filePath, oldPath, side, maxBytes, cwd?) {
+      return getGitFileBytesForDiff(runtime, diffType, defaultBranch, filePath, oldPath, side, maxBytes, cwd);
+    },
+
+    listFiles(diffType, defaultBranch, cwd?) {
+      return listGitFilesForDiff(runtime, diffType, defaultBranch, cwd);
+    },
+
     getDiffFingerprint(diffType, defaultBranch, cwd?, options?) {
       return getGitDiffFingerprint(runtime, diffType, defaultBranch, cwd, options);
     },
@@ -292,7 +343,7 @@ export function createJjProvider(runtime: ReviewJjRuntime, gitRuntime: ReviewGit
     },
 
     ownsDiffType(diffType: string): boolean {
-      return JJ_DIFF_TYPES.has(diffType);
+      return JJ_DIFF_TYPES.has(diffType) || parseJjCommitDiffType(diffType) !== null;
     },
 
     getContext(cwd?: string): Promise<GitContext> {
@@ -305,6 +356,14 @@ export function createJjProvider(runtime: ReviewJjRuntime, gitRuntime: ReviewGit
 
     getFileContents(diffType, defaultBranch, filePath, oldPath?, cwd?) {
       return getJjFileContentsForDiff(runtime, diffType, defaultBranch, filePath, oldPath, cwd);
+    },
+
+    getFileBytes(diffType, defaultBranch, filePath, oldPath, side, maxBytes, cwd?) {
+      return getJjFileBytesForDiff(runtime, diffType, defaultBranch, filePath, oldPath, side, maxBytes, cwd);
+    },
+
+    listFiles(diffType, defaultBranch, cwd?) {
+      return listJjFilesForDiff(runtime, diffType, defaultBranch, cwd);
     },
 
     getDiffFingerprint(diffType, defaultBranch, cwd?) {
@@ -346,6 +405,14 @@ export function createGitButlerProvider(runtime: ReviewGitButlerRuntime): VcsPro
 
     getFileContents(diffType, _defaultBranch, filePath, oldPath?, cwd?) {
       return getGitButlerFileContentsForDiff(runtime, diffType, filePath, oldPath, cwd);
+    },
+
+    getFileBytes(diffType, _defaultBranch, filePath, oldPath, side, maxBytes, cwd?) {
+      return getGitButlerFileBytesForDiff(runtime, diffType, filePath, oldPath, side, maxBytes, cwd);
+    },
+
+    listFiles(diffType, _defaultBranch, cwd?) {
+      return listGitButlerFilesForDiff(runtime, diffType, cwd);
     },
 
     getDiffFingerprint(diffType, _defaultBranch, cwd?, options?) {
@@ -488,6 +555,11 @@ export function createVcsApi(providers: readonly VcsProvider[]): VcsApi {
       if (diffType === "jj-line" && ownsRequestedDiffType && requestedBase) {
         return requestedBase;
       }
+      // Evolution diff compares against the change's previous state, never
+      // the line base (the same base the UI picks when switching to it).
+      if (diffType === "jj-evolog" && gitContext.jjEvologs?.[1]) {
+        return gitContext.jjEvologs[1].commitId;
+      }
       return gitContext.defaultBranch;
     }
     return requestedBase ?? gitContext.defaultBranch;
@@ -514,17 +586,32 @@ export function createVcsApi(providers: readonly VcsProvider[]): VcsApi {
       const { provider, gitContext } = await getContextWithProvider(options.cwd, options.vcsType);
       const ownsRequestedDiffType = options.requestedDiffType !== undefined
         && provider.ownsDiffType(options.requestedDiffType);
-      const diffType = resolveRequestedDiffType(
+      const requestedDiffType = resolveRequestedDiffType(
         provider,
         gitContext,
         options.requestedDiffType,
         options.configuredDiffType,
       );
+      const resolution = resolveAvailableDiffType(gitContext, requestedDiffType, options.requestedBase !== undefined);
+      const fallback = resolution.fallback;
+      const diffType = resolution.diffType;
       const base = resolveInitialBase(gitContext, diffType, options.requestedBase, ownsRequestedDiffType);
       const result = await provider.runDiff(diffType, base, gitContext.cwd ?? options.cwd, {
         hideWhitespace: options.hideWhitespace,
+        captureFileIdentities: provider.id === "git",
       });
-      const effectiveContext = result.gitContext ?? gitContext;
+      const resultContext = result.gitContext ?? gitContext;
+      const effectiveContext = fallback
+        ? {
+            ...resultContext,
+            diffFallback: {
+              requestedDiffType,
+              effectiveDiffType: diffType,
+              message: fallback.message,
+              candidates: fallback.candidates,
+            },
+          }
+        : resultContext;
 
       return {
         gitContext: effectiveContext,
@@ -534,6 +621,7 @@ export function createVcsApi(providers: readonly VcsProvider[]): VcsApi {
         gitRef: result.label,
         error: result.error,
         fingerprint: result.fingerprint,
+        fileIdentities: result.fileIdentities,
       };
     },
 
@@ -556,6 +644,26 @@ export function createVcsApi(providers: readonly VcsProvider[]): VcsApi {
     ): Promise<{ oldContent: string | null; newContent: string | null }> {
       const provider = await getProviderForOperation(diffType, cwd);
       return provider.getFileContents(diffType, defaultBranch, filePath, oldPath, cwd);
+    },
+
+    async getVcsFileBytesForDiff(
+      diffType: DiffType,
+      defaultBranch: string,
+      filePath: string,
+      oldPath: string | undefined,
+      side: DiffSide,
+      maxBytes: number,
+      cwd?: string,
+    ): Promise<FileBytesRead> {
+      const provider = await getProviderForOperation(diffType, cwd);
+      if (!provider.getFileBytes) return { kind: "unavailable" };
+      return provider.getFileBytes(diffType, defaultBranch, filePath, oldPath, side, maxBytes, cwd);
+    },
+
+    async listVcsFiles(diffType: DiffType, defaultBranch: string, cwd?: string): Promise<RepoFileListing | null> {
+      const provider = await getProviderForOperation(diffType, cwd);
+      if (!provider.listFiles) return null;
+      return provider.listFiles(diffType, defaultBranch, cwd);
     },
 
     async getVcsDiffFingerprint(
@@ -618,16 +726,30 @@ export function createVcsApi(providers: readonly VcsProvider[]): VcsApi {
   };
 }
 
+export function resolveAvailableDiffType(
+  gitContext: GitContext,
+  requestedDiffType: DiffType,
+  hasExplicitBase = false,
+): { diffType: DiffType; fallback?: NonNullable<GitContext["diffAvailability"]>[string] } {
+  const fallback = hasExplicitBase ? undefined : gitContext.diffAvailability?.[requestedDiffType];
+  return {
+    diffType: (fallback?.fallbackDiffType ?? requestedDiffType) as DiffType,
+    ...(fallback && { fallback }),
+  };
+}
+
 export function resolveInitialDiffType(
   gitContext: GitContext,
   configuredDiffType: DiffType,
 ): DiffType {
   if (gitContext.vcsType === "p4") {
-    return "p4-default";
+    const { diffOptions } = gitContext;
+    if (diffOptions.some((option) => option.id === "p4-default")) return "p4-default";
+    const firstChangelist = diffOptions.find((option) => isP4DiffType(option.id));
+    return (firstChangelist?.id ?? "p4-default") as DiffType;
   }
-  if (gitContext.vcsType === "jj") {
-    return "jj-current";
-  }
+  // jj: a saved jj mode the change offers wins; anything else (a Git mode,
+  // or Evolution diff with no history) falls to the first option, Current change.
   if (gitContext.diffOptions.some((option) => option.id === configuredDiffType)) {
     return configuredDiffType;
   }
@@ -832,10 +954,18 @@ async function jjSnapshotPatch(
   if (result.exitCode !== 0) {
     throw new Error((result.stderr.trim() || "Jujutsu diff failed.").slice(0, 2_000));
   }
-  return result.stdout
-    .split(/(?=^diff --git )/m)
-    .filter((chunk) => !/^Binary files /m.test(chunk))
-    .join("");
+  return dropBinaryPatchFiles(result.stdout);
+}
+
+/**
+ * The patch without its binary files (`git apply` cannot replay jj's binary
+ * entries). Files start, and `Binary files ` lines are read, only after a
+ * `\n`: a changed line holding a lone CR, U+2028 or U+2029 before either text
+ * would otherwise split its file in two or drop it from the snapshot.
+ */
+export function dropBinaryPatchFiles(patch: string): string {
+  const { prefix, files } = splitPatchFiles(patch);
+  return [prefix, ...files].filter((chunk) => !hasPatchLine(chunk, "Binary files ")).join("");
 }
 
 async function materializeJjSnapshot(

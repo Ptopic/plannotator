@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,8 +22,10 @@ import {
   readReferenceSkillContent,
   resolveRequestedReviewProfile,
   SKILL_CONTENT_HEAD_BYTES,
+  resolveGlobalSkillRoots,
   stripFrontmatter,
 } from "./review-skill-loader";
+import { checkoutIsScratch, makeOutsideScratch } from "../../tests/helpers/outside-scratch";
 
 // Launch-time resolution used by review.ts / serverReview.ts. Tested directly so
 // both runtimes' resolution stays pinned without standing up a full review server.
@@ -156,6 +159,143 @@ describe("discoverSkills — root resolution", () => {
 
     const matches = discoverSkills().filter((s) => s.name === "shared-skill");
     expect(matches).toHaveLength(1);
+  });
+});
+
+// The failure this catches: a test Inbox reading the person's real skill folders
+// because its test left HOME alone (typing in a reply box lists them), or the
+// sandbox check leaking into a real run. `outside` stands in for a real home: a
+// folder that exists and is not scratch, made here, never the real one.
+describe.skipIf(checkoutIsScratch)("resolveGlobalSkillRoots — test sandbox", () => {
+  let outside = "";
+
+  const seedEveryDefaultRoot = (at: string) => {
+    writeSkill(join(at, ".claude", "skills"), "in-claude");
+    writeSkill(join(at, ".codex", "skills"), "in-codex");
+    writeSkill(join(at, ".config", "opencode", "skills"), "in-opencode");
+    writeSkill(join(at, ".config", "opencode", "skill"), "in-opencode-singular");
+    writeSkill(join(at, ".agents", "skills"), "in-agents");
+    writeSkill(join(at, ".config", "agents", "skills"), "in-config");
+    writeSkill(join(at, ".claude", "skills", "synced", "account-1"), "in-synced");
+    const installPath = join(at, ".claude", "plugins", "cache", "market", "seed", "v1");
+    writeSkill(join(installPath, "skills"), "in-plugin");
+    writeFileSync(
+      join(at, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({ plugins: { "seed@market": [{ scope: "user", installPath }] } }),
+    );
+    writeFileSync(join(at, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "seed@market": true } }));
+  };
+  const everyDefaultRoot = (at: string) => [
+    { dir: join(at, ".claude", "skills"), root: "claude" },
+    { dir: join(at, ".codex", "skills"), root: "codex" },
+    { dir: join(at, ".config", "opencode", "skills"), root: "opencode" },
+    { dir: join(at, ".config", "opencode", "skill"), root: "opencode" },
+    { dir: join(at, ".agents", "skills"), root: "universal" },
+    { dir: join(at, ".config", "agents", "skills"), root: "universal" },
+    { dir: join(at, ".claude", "skills", "synced", "account-1"), root: "claude" },
+  ];
+  const useDefaultRootsOf = (at: string) => {
+    setEnv("HOME", at);
+    setEnv("CLAUDE_CONFIG_DIR", undefined);
+    setEnv("CODEX_HOME", undefined);
+    setEnv("OPENCODE_CONFIG_DIR", undefined);
+    setEnv("XDG_CONFIG_HOME", undefined);
+    setEnv("QWEN_HOME", undefined);
+  };
+
+  beforeEach(() => {
+    outside = makeOutsideScratch();
+  });
+
+  afterEach(() => {
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  for (const [label, value] of [["unset", undefined], ["empty", ""]] as const) {
+    test(`sandbox ${label}: every default folder, scratch or not`, () => {
+      setEnv("PLANNOTATOR_TEST_SANDBOX", value);
+      seedEveryDefaultRoot(outside);
+      useDefaultRootsOf(outside);
+
+      expect(resolveGlobalSkillRoots()).toEqual(everyDefaultRoot(outside));
+      expect(discoverSkills().map((s) => s.name)).toEqual(["in-claude", "in-codex", "in-opencode", "in-opencode-singular", "in-agents", "in-config", "in-synced", "seed:in-plugin"]);
+
+      // The env overrides, too. Folders that do not exist yet are still listed.
+      setEnv("CLAUDE_CONFIG_DIR", join(outside, "c"));
+      setEnv("CODEX_HOME", join(outside, "x"));
+      setEnv("XDG_CONFIG_HOME", join(outside, "g"));
+      setEnv("OPENCODE_CONFIG_DIR", join(outside, "o"));
+      expect(resolveGlobalSkillRoots()).toEqual([
+        { dir: join(outside, "c", "skills"), root: "claude" },
+        { dir: join(outside, "x", "skills"), root: "codex" },
+        { dir: join(outside, "o", "skills"), root: "opencode" },
+        { dir: join(outside, "o", "skill"), root: "opencode" },
+        { dir: join(outside, ".agents", "skills"), root: "universal" },
+        { dir: join(outside, "g", "agents", "skills"), root: "universal" },
+      ]);
+    });
+  }
+
+  // Any non-empty value is on. The preload sets a path (tests/setup/feedback-archive-off.ts), specs mostly "1".
+  for (const value of ["1", "0", join(tmpdir(), "plannotator-test-marker")]) {
+    test(`sandbox ${value}: a home that is not scratch is not read at all`, () => {
+      setEnv("PLANNOTATOR_TEST_SANDBOX", value);
+      seedEveryDefaultRoot(outside);
+      useDefaultRootsOf(outside);
+
+      expect(resolveGlobalSkillRoots()).toEqual([]);
+      expect(discoverSkills()).toEqual([]);
+      expect(listReferenceSkills()).toEqual([]);
+    });
+
+    test(`sandbox ${value}: a scratch HOME's seeded skills are all found`, () => {
+      setEnv("PLANNOTATOR_TEST_SANDBOX", value);
+      seedEveryDefaultRoot(home);
+      useDefaultRootsOf(home);
+
+      expect(resolveGlobalSkillRoots()).toEqual(everyDefaultRoot(home));
+      expect(discoverSkills().map((s) => s.name)).toEqual(["in-claude", "in-codex", "in-opencode", "in-opencode-singular", "in-agents", "in-config", "in-synced", "seed:in-plugin"]);
+    });
+
+    test(`sandbox ${value}: judged folder by folder, as for a runner's HOME with scratch overrides`, () => {
+      setEnv("PLANNOTATOR_TEST_SANDBOX", value);
+      seedEveryDefaultRoot(outside);
+      writeSkill(join(home, ".claude", "skills"), "scratch-skill");
+      setEnv("HOME", outside);
+      // CLAUDE_CONFIG_DIR, CODEX_HOME and XDG_CONFIG_HOME stay in the scratch home (beforeEach).
+
+      expect(discoverSkills().map((s) => s.name)).toEqual(["scratch-skill"]);
+    });
+
+    test(`sandbox ${value}: a scratch link to a folder that is not scratch is not read`, () => {
+      setEnv("PLANNOTATOR_TEST_SANDBOX", value);
+      writeSkill(join(outside, ".claude", "skills"), "through-the-link");
+      symlinkSync(join(outside, ".claude"), join(home, "claude-link"));
+      setEnv("CLAUDE_CONFIG_DIR", join(home, "claude-link"));
+
+      expect(discoverSkills()).toEqual([]);
+    });
+  }
+});
+
+describe("Claude Code's claude.ai-synced skills", () => {
+  const claudeHome = () => join(home, ".claude");
+
+  test("a skill synced from claude.ai (skills/synced/<account>/<skill>) is discovered", () => {
+    writeSkill(join(claudeHome(), "skills", "synced", "account-1"), "synced-skill");
+
+    const found = discoverSkills().find((s) => s.name === "synced-skill");
+    expect(found?.root).toBe("claude");
+    expect(found?.sourcePath).toBe(join(claudeHome(), "skills", "synced", "account-1", "synced-skill"));
+  });
+
+  test("a global skill wins a name clash with a synced skill", () => {
+    writeSkill(join(home, ".agents", "skills"), "code-review", "# global version");
+    writeSkill(join(claudeHome(), "skills", "synced", "account-1"), "code-review", "# synced version");
+
+    const dups = discoverSkills().filter((s) => s.name === "code-review");
+    expect(dups).toHaveLength(1);
+    expect(dups[0].sourcePath).toBe(join(home, ".agents", "skills", "code-review"));
   });
 });
 
@@ -313,6 +453,16 @@ describe("launch resolution", () => {
     // Renamed/removed skill or stale cookie — fail loud, never quietly downgrade.
     expect(() => resolveLaunchProfile("skill:not-curated")).toThrow(/not available/);
     expect(() => resolveLaunchProfile("skill:does-not-exist")).toThrow(/not available/);
+  });
+
+  test("a skill too long for the prompt is kept and listed: the agent is told to read its SKILL.md whole", () => {
+    const dir = writeSkill(join(home, ".claude", "skills"), "long-review", `# Long\n\n${"check every line. ".repeat(2_000)}`);
+    writeCuration(["long-review"]);
+    expect(loadReviewProfiles().map((p) => p.id)).toContain("skill:long-review");
+    const profile = resolveLaunchProfile("skill:long-review");
+    expect(profile.id).toBe("skill:long-review");
+    expect(profile.instructions).toContain(`read all of ${join(dir, "SKILL.md")}`);
+    expect(profile.instructions.length).toBeLessThan(1_000);
   });
 
   test("a curated skill with an empty body throws (could not be loaded)", () => {
@@ -832,5 +982,81 @@ describe("readReferenceSkillContent — human-only skill injection source", () =
     writeFileSync(join(dir, "SKILL.md"), "---\nname: unterminated\n# not closed");
     const result = readReferenceSkillContent("unterminated")!;
     expect(result.content).toBe("---\nname: unterminated\n# not closed");
+  });
+});
+
+describe("plugin skills in the catalog", () => {
+  function installClaudePlugin(plugin: string, skills: Array<{ name: string; humanOnly?: boolean }>) {
+    const claude = join(home, ".claude");
+    const installPath = join(claude, "plugins", "cache", "market", plugin, "v1");
+    for (const skill of skills) {
+      const dir = join(installPath, "skills", skill.name);
+      mkdirSync(dir, { recursive: true });
+      const fm = skill.humanOnly ? "disable-model-invocation: true\n" : "";
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: ${skill.name}\n${fm}---\n${plugin} ${skill.name} body\n`);
+    }
+    mkdirSync(join(claude, "plugins"), { recursive: true });
+    writeFileSync(
+      join(claude, "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { [`${plugin}@market`]: [{ scope: "user", installPath }] } }),
+    );
+    writeFileSync(join(claude, "settings.json"), JSON.stringify({ enabledPlugins: { [`${plugin}@market`]: true } }));
+  }
+
+  test("listReferenceSkills includes a Claude plugin skill under its namespaced name", () => {
+    installClaudePlugin("writing", [{ name: "writing" }]);
+    writeSkill(join(home, ".claude", "skills"), "writing");
+    const skills = listReferenceSkills();
+    expect(skills.map((s) => [s.name, s.root])).toEqual([
+      ["writing", "claude"],
+      ["writing:writing", "claude"],
+    ]);
+  });
+
+  test("a user skill hides a Gemini extension skill of the same name", () => {
+    writeSkill(join(home, ".agents", "skills"), "shared", "user copy");
+    const ext = join(home, ".gemini", "extensions", "ext", "skills", "shared");
+    mkdirSync(ext, { recursive: true });
+    writeFileSync(join(ext, "SKILL.md"), "extension copy");
+    const shared = discoverSkills().filter((s) => s.name === "shared");
+    expect(shared).toHaveLength(1);
+    expect(shared[0]).toMatchObject({ root: "universal" });
+  });
+
+  test("readReferenceSkillContent reads a plugin skill and its humanOnly flag", () => {
+    installClaudePlugin("plug", [{ name: "human-only", humanOnly: true }]);
+    expect(readReferenceSkillContent("plug:human-only")).toMatchObject({
+      name: "plug:human-only",
+      content: "plug human-only body",
+      humanOnly: true,
+    });
+  });
+
+  test("a plugin source that throws is skipped: global skills and the other plugin skills still list", () => {
+    writeSkill(join(home, ".claude", "skills"), "mine");
+    installClaudePlugin("plug", [{ name: "audit" }]);
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(join(home, ".codex", "config.toml"), "");
+    // Only the Codex source reads a config.toml; make that read throw.
+    const realExists = fs.existsSync;
+    const exists = spyOn(fs, "existsSync").mockImplementation((p: fs.PathLike) => {
+      if (String(p).endsWith("config.toml")) throw new Error("codex exploded");
+      return realExists(p);
+    });
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(discoverSkills().map((s) => s.name)).toEqual(["mine", "plug:audit"]);
+      expect(errors.mock.calls.some((call) => String(call[0]).includes("codex exploded"))).toBe(true);
+    } finally {
+      exists.mockRestore();
+      errors.mockRestore();
+    }
+  });
+
+  test("listAllSkills lists a plugin skill for the add-a-review picker", () => {
+    installClaudePlugin("plug", [{ name: "audit" }]);
+    expect(listAllSkills()).toContainEqual(
+      expect.objectContaining({ name: "plug:audit", root: "claude", enabled: false }),
+    );
   });
 });

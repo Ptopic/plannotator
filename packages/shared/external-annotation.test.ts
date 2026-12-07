@@ -4,7 +4,7 @@
  * finding submits cleanly while a broken line finding is still rejected.
  */
 import { describe, expect, test } from "bun:test";
-import { createAnnotationStore, transformReviewInput } from "./external-annotation";
+import { createAnnotationStore, isContextAnnotation, transformPlanInput, transformReviewInput, validateAnnotationPatch } from "./external-annotation";
 
 function ok(body: unknown) {
   const r = transformReviewInput(body);
@@ -146,5 +146,57 @@ describe("annotation store update — identity fields are pinned", () => {
     expect(updated).toEqual({ id: "a1", source: "tool", text: "after", dismissed: true });
     expect(store.version).toBe(v + 1);
     expect(store.update("missing", { text: "x" })).toBeNull();
+  });
+});
+
+// Owner decision 5: agents may read answers to `:::question` blocks but never
+// write them. What regresses: the external-annotations API starts passing a
+// `questionAnswer` through, so a script or agent could answer for the human.
+describe("external annotations never carry questionAnswer", () => {
+  const questionAnswer = { v: 1, key: "q-1a2b3c4d", kind: "single", prompt: "Which?", selected: ["A"] };
+
+  test("POST drops it", () => {
+    const r = transformPlanInput({ source: "agent", text: "Answer: A", originalText: "Which?", questionAnswer });
+    if ("error" in r) throw new Error(r.error);
+    expect(r.annotations[0]).not.toHaveProperty("questionAnswer");
+  });
+
+  test("PATCH drops it", () => {
+    const r = validateAnnotationPatch("plan", { text: "edited", questionAnswer });
+    if ("error" in r) throw new Error(r.error);
+    expect(r.fields).toEqual({ text: "edited" });
+  });
+});
+
+// #2588: an outside tool's context note is not the reviewer's comment. What
+// regresses: the role is lost on POST (the note becomes a comment the review
+// sends and posts), a PATCH turns a note into a comment or a comment into a
+// note, or a note with nowhere to be drawn is stored.
+describe("review context notes (role)", () => {
+  test("POST keeps role context on a line or file note; feedback or no role is an ordinary comment", () => {
+    const [line] = ok({ source: "why", role: "context", filePath: "src/a.ts", lineStart: 1, lineEnd: 2, text: "Moved here." });
+    const [file] = ok({ source: "why", role: "context", scope: "file", filePath: "src/a.ts", text: "Split from b.ts." });
+    const [feedback] = ok({ source: "why", role: "feedback", filePath: "src/a.ts", lineStart: 1, lineEnd: 1, text: "Fix." });
+    const [plain] = ok({ source: "why", filePath: "src/a.ts", lineStart: 1, lineEnd: 1, text: "Fix." });
+    expect([line.role, file.role]).toEqual(["context", "context"]);
+    expect([isContextAnnotation(line), isContextAnnotation(file)]).toEqual([true, true]);
+    expect(feedback).not.toHaveProperty("role");
+    expect(plain).not.toHaveProperty("role");
+    expect([isContextAnnotation(feedback), isContextAnnotation(plain)]).toEqual([false, false]);
+  });
+
+  test("POST refuses an unknown role and a context note with no file", () => {
+    const unknown = transformReviewInput({ source: "why", role: "note", filePath: "a.ts", lineStart: 1, lineEnd: 1, text: "x" });
+    expect("error" in unknown && unknown.error).toContain("invalid role");
+    const general = transformReviewInput({ source: "why", role: "context", scope: "general", text: "x" });
+    expect("error" in general && general.error).toContain("needs a file");
+  });
+
+  test("PATCH cannot set or clear the role", () => {
+    for (const role of ["context", "feedback", null]) {
+      const r = validateAnnotationPatch("review", { text: "edited", role });
+      if ("error" in r) throw new Error(r.error);
+      expect(r.fields).toEqual({ text: "edited" });
+    }
   });
 });

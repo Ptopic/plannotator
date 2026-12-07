@@ -1,10 +1,11 @@
 /**
  * Core HTTP helpers for Pi extension servers.
- * parseBody, parseJsonBody, json, handleApiNotFound, html, send, toWebRequest
+ * parseBody, parseJsonBody, json, handleApiNotFound, serveApp, send, toWebRequest
  */
 
-import type { IncomingMessage } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
+import type { PackedApp } from "../generated/packed-app.ts";
 
 /** The raw request body as text (for endpoints where an empty body is meaningful, e.g. all-optional JSON). */
 export function readBody(req: IncomingMessage): Promise<string> {
@@ -54,12 +55,23 @@ export function handleApiNotFound(
 	json(res, { error: "Not found", path }, 404);
 }
 
-export function html(
-	res: import("node:http").ServerResponse,
-	content: string,
-): void {
-	res.writeHead(200, { "Content-Type": "text/html" });
-	res.end(content);
+/**
+ * Serve the built app to every route no other handler claimed: a chunk or
+ * asset packed into it under `/assets/`, else the page itself (SPA). Remote
+ * sessions get the page and text chunks compressed when the client accepts
+ * br/gzip (#1617); local sessions get them unchanged. Mirrors the Bun servers'
+ * `packedAppResponse` (generated/packed-app.ts, shared with them).
+ */
+export async function serveApp(
+	app: PackedApp,
+	req: IncomingMessage,
+	res: ServerResponse,
+	pathname: string,
+	compress: boolean,
+): Promise<void> {
+	const answer = await app.answer(pathname, req.method, req.headers["accept-encoding"], compress);
+	res.writeHead(answer.status, answer.headers);
+	res.end(answer.body);
 }
 
 export function send(

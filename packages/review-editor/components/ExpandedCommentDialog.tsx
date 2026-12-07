@@ -1,9 +1,13 @@
-import React, { useRef } from 'react';
+import { LineFeedbackToolsContext } from './LineFeedbackTools';
+import React, { useContext, useRef, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { SparklesIcon } from '@plannotator/ui/components/SparklesIcon';
 import { useReviewAnnotationToolbarShortcuts } from '@plannotator/ui/shortcuts';
+import { useConfigValue } from '@plannotator/ui/config';
+import { isCommentSubmitKey } from '@plannotator/ui/utils/commentSubmitKey';
 
 interface ExpandedCommentDialogProps {
+  voiceTarget?: string;
   title: string;
   commentText: string;
   setCommentText: (text: string) => void;
@@ -22,10 +26,11 @@ interface ExpandedCommentDialogProps {
 
 export const ExpandedCommentDialog: React.FC<ExpandedCommentDialogProps> = ({
   title,
+  voiceTarget,
   commentText,
   setCommentText,
   isEditing,
-  canSubmit,
+  canSubmit: hasContent,
   aiAvailable = false,
   onAskAI,
   onSubmit,
@@ -36,10 +41,14 @@ export const ExpandedCommentDialog: React.FC<ExpandedCommentDialogProps> = ({
   onEditSuggestion,
   hasSuggestedCode = false,
 }) => {
+  const FeedbackTools = useContext(LineFeedbackToolsContext);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const canSubmit = hasContent && !voiceBusy;
   const dialogRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const askAIEnabled = aiAvailable && !!onAskAI && commentText.trim().length > 0;
   const submitLabel = isEditing ? 'Update' : 'Add Comment';
+  const enterSavesComment = useConfigValue('enterSavesComment');
 
   useReviewAnnotationToolbarShortcuts({
     target: 'document',
@@ -80,6 +89,7 @@ export const ExpandedCommentDialog: React.FC<ExpandedCommentDialogProps> = ({
         <div className="pn-visible-viewport-overlay z-[2000] pointer-events-none flex items-center justify-center">
           <Dialog.Popup
             ref={dialogRef}
+            data-highlight-composer=""
             aria-modal="true"
             initialFocus={autoFocus
               ? () => {
@@ -121,14 +131,26 @@ export const ExpandedCommentDialog: React.FC<ExpandedCommentDialogProps> = ({
           </div>
 
           <div className="px-4 py-3 min-h-0 flex-1 flex">
+            {/* The host's tools (the Inbox's mic) draw inside this box: over the field's right edge, and below it. */}
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             <textarea
               data-pn-mobile-editable="true"
               ref={textareaRef}
               value={commentText}
               onChange={(event) => setCommentText(event.target.value)}
+              onKeyDown={(event) => {
+                // Mod+Enter is the shortcut scope's (above). A plain Enter saves
+                // only with "Enter saves a comment" on; Shift+Enter stays a newline.
+                if (event.metaKey || event.ctrlKey) return;
+                if (!isCommentSubmitKey(event, enterSavesComment)) return;
+                event.preventDefault();
+                if (canSubmit) onSubmit();
+              }}
               placeholder="Leave feedback..."
               className="w-full h-full min-h-0 max-h-full bg-muted text-sm leading-relaxed placeholder:text-muted-foreground resize-y focus:outline-none rounded-lg border-0 px-3 py-2"
             />
+            {FeedbackTools && <FeedbackTools key={voiceTarget} textareaRef={textareaRef} onBusyChange={setVoiceBusy} />}
+            </div>
           </div>
 
           <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-border/50">

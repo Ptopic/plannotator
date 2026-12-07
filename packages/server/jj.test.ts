@@ -8,6 +8,9 @@ import {
   runtime as jjRuntime,
   selectDefaultJjCompareTarget,
 } from "./jj";
+import { useScratchJjConfig } from "../../tests/helpers/jj-scratch-config";
+
+const jjConfig = useScratchJjConfig();
 
 describe("jj diff args", () => {
   test("builds git-format diff args for each jj mode", () => {
@@ -28,7 +31,7 @@ describe("jj diff args", () => {
 
     expect(getJjDiffArgs("jj-all", "trunk()")).toEqual({
       args: ["diff", "--git", "--from", "root()", "--to", "@"],
-      label: "All files",
+      label: "Every file",
     });
   });
 
@@ -45,35 +48,19 @@ describe("jj diff args", () => {
 });
 
 describe("jj compare targets", () => {
-  test("resolves a readable target for the detected line base", async () => {
-    await expect(selectDefaultJjCompareTarget({
-      async runJj() {
-        return { stdout: '[{"name":"main"},{"name":"main","remote":"origin"}]\\t0123456789abcdef\\n', stderr: "", exitCode: 0 };
-      },
-    })).resolves.toBe("main@origin");
-
-    await expect(selectDefaultJjCompareTarget({
-      async runJj() {
-        return { stdout: '[{"name":"main"}]\\t0123456789abcdef\\n', stderr: "", exitCode: 0 };
-      },
-    })).resolves.toBe("main");
-
-    await expect(selectDefaultJjCompareTarget({
-      async runJj() {
-        return { stdout: "[]\\t0123456789abcdef\\n", stderr: "", exitCode: 0 };
-      },
-    })).resolves.toBe("0123456789abcdef");
-
-    // Generated `jj git push --change` bookmarks are never a readable target.
-    await expect(selectDefaultJjCompareTarget({
-      async runJj() {
-        return {
-          stdout: '[{"name":"push-vmopwunwxopv","remote":"origin"}]\\t0123456789abcdef\\n',
-          stderr: "",
-          exitCode: 0,
-        };
-      },
-    })).resolves.toBe("0123456789abcdef");
+  test("uses the exact commit ID for the detected line base", async () => {
+    for (const bookmarks of [
+      '[{"name":"main"},{"name":"main","remote":"origin"}]',
+      '[{"name":"main"}]',
+      "[]",
+      '[{"name":"push-vmopwunwxopv","remote":"origin"}]',
+    ]) {
+      await expect(selectDefaultJjCompareTarget({
+        async runJj() {
+          return { stdout: `${bookmarks}\\t0123456789abcdef\\t"Base"\\n`, stderr: "", exitCode: 0 };
+        },
+      })).resolves.toBe("0123456789abcdef");
+    }
 
     // An unresolvable base degrades to the previous default instead of aborting
     // review startup, which has no handler for a throw.
@@ -121,7 +108,7 @@ describe("jj runtime output ceiling", () => {
   testIfJj("stops reading and flags truncation once maxOutputBytes is passed", async () => {
     workspace = mkdtempSync(join(tmpdir(), "plannotator-jj-cap-"));
     const jj = (args: string[]) => {
-      const result = Bun.spawnSync(["jj", ...args], { cwd: workspace, stdout: "pipe", stderr: "pipe" });
+      const result = Bun.spawnSync(["jj", ...args], { cwd: workspace, env: jjConfig.env(), stdout: "pipe", stderr: "pipe" });
       if (result.exitCode !== 0) throw new Error(result.stderr.toString());
     };
     jj(["git", "init", "."]);

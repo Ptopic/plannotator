@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { type QuickLabel, getQuickLabels } from '../utils/quickLabels';
+import { type QuickLabel, getQuickLabels, quickLabelIndexForDigit } from '../utils/quickLabels';
 import { QuickLabelDropdown } from './QuickLabelDropdown';
 
 interface FloatingQuickLabelPickerProps {
@@ -9,6 +9,13 @@ interface FloatingQuickLabelPickerProps {
   cursorHint?: { x: number; y: number };
   onSelect: (label: QuickLabel) => void;
   onDismiss: () => void;
+  /**
+   * The toolbar that opened it is for an unpainted selection (a touch
+   * screen's, still the system's): the picker counts as part of it, so a
+   * press on a label is not a change of the selection, and the press leaves
+   * the page's selection alone. Absent: as before.
+   */
+  unpainted?: boolean;
 }
 
 const PICKER_WIDTH = 192;
@@ -18,7 +25,7 @@ const VIEWPORT_PADDING = 12;
 function computePosition(
   anchorEl: HTMLElement,
   cursorHint?: { x: number; y: number },
-): { top: number; left: number; flipAbove: boolean } {
+): { top: number; left: number; flipAbove: boolean; maxHeight: number } {
   const rect = anchorEl.getBoundingClientRect();
 
   // Vertical: use anchor rect for above/below decision + placement
@@ -40,7 +47,12 @@ function computePosition(
   // Clamp to viewport
   left = Math.max(VIEWPORT_PADDING, Math.min(left, window.innerWidth - PICKER_WIDTH - VIEWPORT_PADDING));
 
-  return { top, left, flipAbove };
+  // Height: what the chosen side leaves on screen, so a long list scrolls
+  // inside the picker instead of running past the window's edge.
+  const room = flipAbove ? rect.top - GAP - VIEWPORT_PADDING : window.innerHeight - top - VIEWPORT_PADDING;
+  const maxHeight = Math.max(120, Math.min(480, room));
+
+  return { top, left, flipAbove, maxHeight };
 }
 
 export const FloatingQuickLabelPicker: React.FC<FloatingQuickLabelPickerProps> = ({
@@ -48,8 +60,9 @@ export const FloatingQuickLabelPicker: React.FC<FloatingQuickLabelPickerProps> =
   cursorHint,
   onSelect,
   onDismiss,
+  unpainted = false,
 }) => {
-  const [position, setPosition] = useState<{ top: number; left: number; flipAbove: boolean } | null>(null);
+  const [position, setPosition] = useState<{ top: number; left: number; flipAbove: boolean; maxHeight: number } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const quickLabels = useMemo(() => getQuickLabels(), []);
 
@@ -78,7 +91,7 @@ export const FloatingQuickLabelPicker: React.FC<FloatingQuickLabelPickerProps> =
       if (isDigit && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         const digit = parseInt(e.code.slice(5), 10);
-        const index = digit === 0 ? 9 : digit - 1;
+        const index = quickLabelIndexForDigit(digit);
         if (index < quickLabels.length) {
           onSelect(quickLabels[index]);
         }
@@ -117,6 +130,7 @@ export const FloatingQuickLabelPicker: React.FC<FloatingQuickLabelPickerProps> =
       ref={ref}
       data-quick-label-picker
       data-floating-picker="true"
+      data-pn-touch-selection-offer={unpainted ? '' : undefined}
       className="fixed z-[100]"
       style={{
         top: position.top,
@@ -125,6 +139,8 @@ export const FloatingQuickLabelPicker: React.FC<FloatingQuickLabelPickerProps> =
         ...(position.flipAbove ? { transform: 'translateY(-100%)' } : {}),
         animation: `${animName} 0.12s ease-out`,
       }}
+      // Captured: the rows stop the press themselves.
+      onMouseDownCapture={unpainted ? (e) => e.preventDefault() : undefined}
       onMouseDown={(e) => e.stopPropagation()}
     >
       <style>{`
@@ -138,7 +154,8 @@ export const FloatingQuickLabelPicker: React.FC<FloatingQuickLabelPickerProps> =
         }
       `}</style>
 
-      <div className="bg-popover border border-border/60 rounded-lg shadow-xl overflow-hidden">
+      {/* Any number of labels: a long list scrolls inside the picker instead of running off the screen. */}
+      <div className="bg-popover border border-border/60 rounded-lg shadow-xl overflow-x-hidden overflow-y-auto overscroll-contain" style={{ maxHeight: position.maxHeight }}>
         <QuickLabelDropdown labels={quickLabels} onSelect={onSelect} animate />
       </div>
     </div>,

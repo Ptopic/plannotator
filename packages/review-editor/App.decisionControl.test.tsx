@@ -12,7 +12,7 @@
  *    the state where the old header offered a data-destroying Approve.
  *  - `Request changes…` must deliver the note as a `scope:'general'`
  *    CodeAnnotation with the ''/0/0 sentinels riding the annotations array
- *    AND inside the exported `## General` section, one render after the
+ *    AND inside the exported `## Global comments` section, one render after the
  *    commit — a same-tick submit posts the pre-note payload and silently
  *    drops it (#1449 transport).
  *  - The discard confirm must post the bare approval (empty annotations), and
@@ -30,6 +30,7 @@
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { expectFocusOn } from "../../tests/helpers/focus";
 import {
   resetStorageBackend,
   setStorageBackend,
@@ -42,10 +43,6 @@ mock.module("./workerPool", () => ({
   useIsWorkerPoolReadyOrDisabled: () => true,
   useWorkerPoolThemeSync: () => {},
 }));
-// Image assets only Vite can load; the values are never asserted.
-mock.module("@plannotator/ui/assets/workspaces.webp", () => ({ default: "workspaces.webp" }));
-mock.module("@plannotator/ui/assets/review-sections.png", () => ({ default: "review-sections.png" }));
-mock.module("@plannotator/ui/assets/review-tree.png", () => ({ default: "review-tree.png" }));
 
 const hasDom = typeof document !== "undefined";
 
@@ -62,13 +59,15 @@ const memoryBackend: StorageBackend = {
   removeItem: (key) => void memory.delete(key),
 };
 
-/** Suppress the one-time dialog chain (guide intro → look-and-feel → review
- *  setup → edit mode) so the header is interactable on first render. */
+/** Suppress the one-time dialog chain (guide intro → look-and-feel → edit
+ *  mode → token hover → terminal tools) so the header is interactable on
+ *  first render. */
 function seedFirstRunSeen(): void {
   memory.set("plannotator-plan-look-choice-resolved", "true");
+  memory.set("plannotator-announce-tui-herdr-seen", "1");
+  memory.set("plannotator-announce-inbox-seen", "1");
   memory.set("plannotator-guide-intro-seen", "2");
   memory.set("plannotator-guide-hint-acked", "true");
-  memory.set("plannotator-review-setup-seen", "true");
   memory.set("plannotator-edit-mode-announcement-seen", "3");
   memory.set("plannotator-review-dest-spotlight-seen", "1");
 }
@@ -115,8 +114,13 @@ class StubEventSource {
 
 interface SubmittedBody {
   endpoint: "feedback" | "exit" | "pr-action";
+  /** /api/pr-action only: the review event the dialog posted (#1611). */
+  action?: string;
+  body?: string;
   approved?: boolean;
   feedback?: string;
+  /** /api/feedback only: set by the platform path's status post, never by an agent-path decision. */
+  platform?: unknown;
   annotations?: Array<{
     id?: string;
     type?: string;
@@ -132,6 +136,9 @@ let submissions: SubmittedBody[] = [];
 /** How many upcoming /api/feedback POSTs answer 500. Each failed attempt is
  *  still recorded in `submissions` so its captured body can be asserted. */
 let failFeedbackPosts = 0;
+/** Upcoming /api/feedback POSTs that reject as a network error (a stopped
+ *  server), recorded first. */
+let feedbackNetworkFailures = 0;
 /** When true, /api/diff carries `approvalNotesSupported: true` — the capable
  *  server. Default false mimics an OLD server whose payload has no such
  *  field at all, pinning that absent reads as not-capable. */
@@ -139,6 +146,10 @@ let advertiseApprovalNotes = false;
 /** Extra fields merged into the /api/diff payload — a PR session is entered by
  *  shipping `prMetadata` (+ `platformUser`) exactly the way the server does. */
 let prDiffExtras: Record<string, unknown> | null = null;
+/** Set: /api/pr-action answers with this error, as the server does when the forge refuses. */
+let prActionRefusal: string | null = null;
+/** What /api/ai/capabilities answers; Ask AI is off unless a test says so. */
+let aiCapabilities: Record<string, unknown> = { available: false, providers: [] };
 
 /** GithubPRMetadata shape the diff payload carries in PR mode. */
 const PR_METADATA = {
@@ -156,10 +167,25 @@ const PR_METADATA = {
   url: "https://github.com/acme/widgets/pull/7",
 };
 
-function seedPlatformSession(options?: { selfAuthored?: boolean }): void {
+const MR_METADATA = {
+  platform: "gitlab",
+  host: "gitlab.com",
+  projectPath: "acme/widgets",
+  iid: 7,
+  title: "Add widget parser",
+  author: "leoreisdias",
+  baseBranch: "main",
+  headBranch: "feature/parser",
+  baseSha: "aaa1111",
+  headSha: "bbb2222",
+  url: "https://gitlab.com/acme/widgets/-/merge_requests/7",
+};
+
+function seedPlatformSession(options?: { selfAuthored?: boolean; gitlab?: boolean }): void {
+  const metadata = options?.gitlab ? MR_METADATA : PR_METADATA;
   prDiffExtras = {
-    prMetadata: PR_METADATA,
-    platformUser: options?.selfAuthored ? PR_METADATA.author : "reviewer",
+    prMetadata: metadata,
+    platformUser: options?.selfAuthored ? metadata.author : "reviewer",
   };
   // The submission's success path opens the PR in a new tab by default;
   // window.open is not a browser here, so keep the toggle off.
@@ -213,11 +239,13 @@ function makeFetch(): typeof fetch {
       });
     }
     if (url.pathname === "/api/pr-action") {
-      submissions.push({ endpoint: "pr-action" });
+      const posted = JSON.parse(String(init?.body ?? "{}")) as { action?: string; body?: string };
+      submissions.push({ endpoint: "pr-action", action: posted.action, body: posted.body });
+      if (prActionRefusal) return Response.json({ error: prActionRefusal }, { status: 500 });
       return Response.json({ ok: true, submission: { status: "complete" } });
     }
     if (url.pathname === "/api/diff/fresh") return Response.json({ fresh: true });
-    if (url.pathname === "/api/ai/capabilities") return Response.json({ available: false, providers: [] });
+    if (url.pathname === "/api/ai/capabilities") return Response.json(aiCapabilities);
     if (url.pathname === "/api/draft") return Response.json({ error: "Not found" }, { status: 404 });
     if (url.pathname === "/api/feedback") {
       submissions.push({
@@ -227,6 +255,10 @@ function makeFetch(): typeof fetch {
       if (failFeedbackPosts > 0) {
         failFeedbackPosts -= 1;
         return Response.json({ error: "boom" }, { status: 500 });
+      }
+      if (feedbackNetworkFailures > 0) {
+        feedbackNetworkFailures -= 1;
+        throw new TypeError("Failed to fetch");
       }
       return Response.json({ ok: true });
     }
@@ -265,9 +297,12 @@ async function settle(): Promise<void> {
   });
 }
 
-async function mount(waitFor: () => unknown): Promise<void> {
+async function mount(
+  waitFor: () => unknown,
+  seed: () => void = seedFirstRunSeen,
+): Promise<void> {
   setStorageBackend(memoryBackend);
-  seedFirstRunSeen();
+  seed();
   globalThis.fetch = makeFetch();
   // SAFETY: the App only uses EventSource's constructor, handlers, and close.
   globalThis.EventSource = StubEventSource as unknown as typeof EventSource;
@@ -327,8 +362,11 @@ afterEach(async () => {
   if (hasDom && originalMatchMedia) window.matchMedia = originalMatchMedia;
   submissions = [];
   failFeedbackPosts = 0;
+  feedbackNetworkFailures = 0;
   advertiseApprovalNotes = false;
   prDiffExtras = null;
+  prActionRefusal = null;
+  aiCapabilities = { available: false, providers: [] };
   seededExternalAnnotations = [];
   memory.clear();
   resetStorageBackend();
@@ -373,6 +411,9 @@ describe.if(hasDom)("review decision control (agent mode)", () => {
     expect(body.approved).toBe(false);
     expect((body.annotations ?? []).some((a) => a.id === "ext-1")).toBe(true);
     expect(body.feedback).toContain("still drops null");
+    // Agent-path feedback is never marked as the platform status post: a host
+    // that saw the flag would log it instead of delivering it.
+    expect("platform" in body).toBe(false);
   });
 
   test("Request changes… delivers the note as a scope:'general' sentinel annotation and in the export", async () => {
@@ -394,8 +435,8 @@ describe.if(hasDom)("review decision control (agent mode)", () => {
       lineEnd: 0,
       text: "rebase on main before merging",
     });
-    // The export the agent reads carries the note under ## General.
-    expect(body.feedback).toContain("## General");
+    // The export the agent reads carries the note under ## Global comments.
+    expect(body.feedback).toContain("## Global comments");
     expect(body.feedback).toContain("rebase on main before merging");
   });
 
@@ -500,6 +541,88 @@ describe.if(hasDom)("review decision control (agent mode)", () => {
     expect(submissions).toHaveLength(2);
   });
 
+  // #2913 gave plan review and annotate Mod+Shift+Enter for the note
+  // composer; code review answered the chord by POSTING the review instead,
+  // so a reviewer reaching for a note sent the decision with no note and no
+  // way back. Guards the open (nothing posted) and the send through it.
+  test("Mod+Shift+Enter opens the note composer instead of posting", async () => {
+    seededExternalAnnotations = [EXTERNAL_FINDING];
+    await mountReview();
+    await settle();
+    await settle();
+
+    expect(primaryButton()!.title).toContain("Send");
+    expect(noteInput()).toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    await settle();
+
+    expect(noteInput()).not.toBeNull();
+    expect(submissions).toHaveLength(0);
+
+    await typeNote("one more pass on the retry path");
+    await pressNoteKey("Enter", { metaKey: true });
+
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0]!.approved).toBe(false);
+    expect(submissions[0]!.feedback).toContain("one more pass on the retry path");
+  });
+
+  // The chord's request is a counter the header control reads. A control
+  // mounted after one press (the compact layout toggled away and back) must
+  // not take that old press as a new one and open the composer by itself.
+  test("a remounted header control does not reopen the composer for an old Mod+Shift+Enter", async () => {
+    let coarse = false;
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+    // SAFETY: implements the MediaQueryList surface the shell hooks consume;
+    // `coarse` flips the compact touch layout, which drops the header control.
+    window.matchMedia = ((query: string) => ({
+      get matches() { return coarse && query.includes("pointer: coarse"); },
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => listeners.delete(listener),
+      dispatchEvent: () => true,
+    })) as unknown as typeof window.matchMedia;
+    const setCoarse = async (value: boolean) => {
+      coarse = value;
+      await act(async () => {
+        for (const listener of [...listeners]) listener({ matches: value } as MediaQueryListEvent);
+      });
+      await settle();
+    };
+
+    seededExternalAnnotations = [EXTERNAL_FINDING];
+    await mountReview();
+    await settle();
+    await settle();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    await settle();
+    expect(noteInput() !== null).toBe(true);
+    await pressNoteKey("Escape");
+    expect(noteInput() === null).toBe(true);
+
+    await setCoarse(true);
+    expect(caretButton() === null).toBe(true);
+    await setCoarse(false);
+    expect(caretButton() !== null).toBe(true);
+    expect(noteInput() === null).toBe(true);
+
+    // A new press still opens it.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    await settle();
+    expect(noteInput() !== null).toBe(true);
+    expect(submissions).toHaveLength(0);
+  });
+
   test("Mod+Enter fires the visible primary", async () => {
     await mountReview();
 
@@ -576,7 +699,7 @@ describe.if(hasDom)("review decision control (agent mode)", () => {
     expect(primaryButton()!.textContent).toContain("Approve");
 
     await act(async () => {
-      document.querySelector<HTMLButtonElement>('button[title="Annotations"]')!.click();
+      document.querySelector<HTMLButtonElement>('button[data-review-panel-toggle]')!.click();
     });
     await settle();
 
@@ -599,8 +722,9 @@ describe.if(hasDom)("review decision control (agent mode)", () => {
     await settle();
 
     // The control is state-driven: one durable comment flips the primary.
+    // The label carries no count (maintainer ruling); the count lives in the menu copy only.
     expect(primaryButton()!.textContent).toContain("Send Feedback");
-    expect(primaryButton()!.textContent).toContain("1");
+    expect(primaryButton()!.textContent).not.toMatch(/\d/);
 
     await act(async () => primaryButton()!.click());
     await settle();
@@ -619,9 +743,13 @@ describe.if(hasDom)("review decision control (agent mode)", () => {
     expect((general as Record<string, unknown>).prUrl).toBeUndefined();
   });
 
-  // Guards the exact regression this project exists to fix on the surface
-  // that has no Mod+Enter (E16-review): compact at zero must offer a visible
-  // positive decision row, and it must post the bare approval body.
+  test("code review opens with no first-run announcement, even on a fresh profile", async () => {
+    await mount(() => document.body.textContent?.includes("Approve"), () => {});
+    for (let attempt = 0; attempt < 5; attempt += 1) await settle();
+    expect(document.querySelector("[data-inbox-announcement-dialog], [data-ask-session-announcement-dialog], [data-terminal-tools-announcement-dialog], [data-agent-tool-announcement-dialog]")).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
   test("compact touch offers a positive decision row at zero and it posts", async () => {
     // SAFETY: implements the MediaQueryList surface the shell hooks consume;
     // coarse-pointer matches put the app in its compact touch layout.
@@ -664,8 +792,25 @@ describe.if(hasDom)("review decision control (agent mode)", () => {
 // the self-approval mute regressing into a dead end or a live approve, and
 // Mod+Enter double-firing while the dialog is open.
 describe.if(hasDom)("review decision control (platform mode)", () => {
-  const submissionDialogOpen = (title: "Post Review Comments" | `Approve ${string}`) =>
+  const submissionDialogOpen = (title: "Post Review Comments" | "Request Changes" | `Approve ${string}`) =>
     Array.from(document.querySelectorAll("h2")).some((el) => el.textContent === title);
+
+  const eventRadio = (value: "comment" | "request_changes") =>
+    document.querySelector<HTMLInputElement>(`[data-review-event-choice] input[value="${value}"]`);
+
+  const dialogConfirm = (label: string) =>
+    Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find((el) => el.textContent?.trim() === label);
+
+  async function typeGeneralComment(text: string): Promise<void> {
+    const input = document.querySelector<HTMLTextAreaElement>('textarea[placeholder="Leave a comment..."]');
+    if (!input) throw new Error("general comment field is not open");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      setter.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
 
   async function pressModEnter(): Promise<void> {
     await act(async () => {
@@ -689,6 +834,90 @@ describe.if(hasDom)("review decision control (platform mode)", () => {
     expect(submissionDialogOpen("Post Review Comments")).toBe(true);
     // The dialog owns submission: opening it must post NOTHING.
     expect(submissions).toHaveLength(0);
+    // #1611: the primary keeps the plain comment flow, no event choice.
+    expect(document.querySelector("[data-review-event-choice]")).toBeNull();
+  });
+
+  // #1611: the menu promised a request-changes choice that did not exist and
+  // every review posted as COMMENT. These guard the choice reaching the wire.
+  test("Post comments, then… offers Comment / Request changes and posts the chosen event", async () => {
+    seedPlatformSession();
+    seededExternalAnnotations = [EXTERNAL_FINDING];
+    await mountReview();
+    await settle();
+    await settle();
+
+    await openMenu();
+    const thenItem = menuItem("Post comments, then");
+    if (!thenItem) throw new Error("Post comments, then… did not render");
+    await act(async () => thenItem.click());
+    await settle();
+
+    expect(eventRadio("comment")?.checked).toBe(true);
+    const requestChanges = eventRadio("request_changes");
+    if (!requestChanges) throw new Error("Request changes choice did not render");
+    expect(requestChanges.disabled).toBe(false);
+    await act(async () => requestChanges.click());
+    await settle();
+    expect(submissionDialogOpen("Request Changes")).toBe(true);
+
+    const confirm = dialogConfirm("Request Changes");
+    if (!confirm) throw new Error("Request Changes confirm did not render");
+    await act(async () => confirm.click());
+    await settle();
+    const posted = submissions.filter((s) => s.endpoint === "pr-action");
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.action).toBe("request_changes");
+    // GitHub refuses an empty REQUEST_CHANGES body; inline-only gets the placeholder.
+    expect(posted[0]!.body?.trim()).toBeTruthy();
+  });
+
+  // The status post that follows a platform submission is the ONLY
+  // /api/feedback body that may carry `platform: true`. Hosts used to infer it
+  // from an empty annotations array, which silently dropped agent-path
+  // feedback made only of PR description / PR comment / editor comments.
+  test("the status post after a platform submission marks itself platform: true", async () => {
+    seedPlatformSession();
+    seededExternalAnnotations = [EXTERNAL_FINDING];
+    await mountReview();
+    await settle();
+    await settle();
+
+    await act(async () => primaryButton()!.click());
+    await settle();
+    const confirm = dialogConfirm("Post Comments");
+    if (!confirm) throw new Error("Post Comments confirm did not render");
+    await act(async () => confirm.click());
+    await settle();
+    await settle();
+
+    expect(submissions.filter((s) => s.endpoint === "pr-action")).toHaveLength(1);
+    const status = submissions.filter((s) => s.endpoint === "feedback");
+    expect(status).toHaveLength(1);
+    expect(status[0]!.platform).toBe(true);
+    expect(status[0]!.annotations).toEqual([]);
+  });
+
+  test("empty-state Request changes… preselects Request changes and posts it", async () => {
+    seedPlatformSession();
+    await mountReview();
+
+    await openMenu();
+    const requestItem = menuItem("Request changes");
+    if (!requestItem) throw new Error("Request changes… did not render");
+    expect(requestItem.disabled).toBe(false);
+    await act(async () => requestItem.click());
+    await settle();
+
+    expect(submissionDialogOpen("Request Changes")).toBe(true);
+    expect(eventRadio("request_changes")?.checked).toBe(true);
+    await typeGeneralComment("Please split the parser change.");
+    await act(async () => dialogConfirm("Request Changes")!.click());
+    await settle();
+    const posted = submissions.filter((s) => s.endpoint === "pr-action");
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.action).toBe("request_changes");
+    expect(posted[0]!.body).toBe("Please split the parser change.");
   });
 
   test("Approve with comments… opens the dialog in approve mode, still posting nothing", async () => {
@@ -759,7 +988,37 @@ describe.if(hasDom)("review decision control (platform mode)", () => {
     expect(statuses[0]!.feedback).toContain("approved on GitHub");
   });
 
-  test("self-authored empty state: muted primary is a no-op (click and Mod+Enter); Request changes… stays live", async () => {
+  // GitLab lets an author approve their own MR unless the project forbids it:
+  // Approve stays live, and a refusal shows GitLab's answer in the open
+  // dialog, with nothing sent to the agent, so the review goes on.
+  test("own GitLab MR: Approve is live; GitLab's refusal shows in the dialog and the review stays open", async () => {
+    seedPlatformSession({ selfAuthored: true, gitlab: true });
+    const refusal = "GitLab refused the approval (401 Unauthorized). The project may not let you approve this merge request.";
+    prActionRefusal = refusal;
+    await mountReview();
+
+    const primary = primaryButton()!;
+    expect(primary.textContent).toContain("Approve");
+    expect(primary.getAttribute("aria-disabled")).toBeNull();
+    await act(async () => primary.click());
+    await settle();
+    expect(submissionDialogOpen("Approve MR")).toBe(true);
+
+    await pressModEnter();
+
+    expect(submissions.filter((s) => s.endpoint === "pr-action").map((s) => s.action)).toEqual(["approve"]);
+    expect(submissionDialogOpen("Approve MR")).toBe(true);
+    expect(document.body.textContent).toContain(refusal);
+    expect(submissions.filter((s) => s.endpoint === "feedback")).toHaveLength(0);
+
+    // Request changes is still there to choose.
+    await act(async () => Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "Cancel")?.click());
+    await settle();
+    await openMenu();
+    expect(menuItem("Request changes")?.disabled).toBe(false);
+  });
+
+  test("self-authored empty state: muted primary is a no-op (click and Mod+Enter); Request changes… mutes, Comment… stays live", async () => {
     seedPlatformSession({ selfAuthored: true });
     await mountReview();
 
@@ -780,20 +1039,33 @@ describe.if(hasDom)("review decision control (platform mode)", () => {
     expect(submissionDialogOpen("Approve PR")).toBe(false);
     expect(submissions).toHaveLength(0);
 
-    // No dead end: the menu's Request changes… still opens the comment dialog.
+    // GitHub refuses REQUEST_CHANGES on your own PR like APPROVE (#1611), so
+    // Request changes… mutes with the reason; Comment… is the live path.
     await openMenu();
     const approveItem = menuItem("Approve with a comment");
     if (!approveItem) throw new Error("muted approve item must render, not disappear");
     expect(approveItem.disabled).toBe(true);
     const requestItem = menuItem("Request changes");
-    if (!requestItem) throw new Error("Request changes… did not render");
-    expect(requestItem.disabled).toBe(false);
-    // Roving focus skips the dead row: initial focus lands on the first
+    if (!requestItem) throw new Error("Request changes… must render muted, not disappear");
+    expect(requestItem.disabled).toBe(true);
+    expect(requestItem.textContent).toContain("You can't request changes on your own PR");
+    const commentItem = menuItem("Comment…");
+    if (!commentItem) throw new Error("Comment… did not render");
+    expect(commentItem.disabled).toBe(false);
+    // Roving focus skips the dead rows: initial focus lands on the first
     // NON-disabled row, so keyboard users are never stranded on the mute.
-    expect(document.activeElement).toBe(requestItem);
+    expectFocusOn(commentItem, "the Comment… row");
     await act(async () => requestItem.click());
     await settle();
+    expect(submissionDialogOpen("Request Changes")).toBe(false);
+    await act(async () => commentItem.click());
+    await settle();
     expect(submissionDialogOpen("Post Review Comments")).toBe(true);
+    // The dialog's Request changes option is disabled with the reason.
+    expect(eventRadio("comment")?.checked).toBe(true);
+    expect(eventRadio("request_changes")?.disabled).toBe(true);
+    expect(document.getElementById("review-request-changes-reason")?.textContent)
+      .toContain("own pull request");
     expect(submissions).toHaveLength(0);
   });
 
@@ -805,12 +1077,16 @@ describe.if(hasDom)("review decision control (platform mode)", () => {
     await settle();
 
     expect(primaryButton()!.textContent).toContain("Post Comments");
-    expect(primaryButton()!.textContent).toContain("1");
 
+    // A tap is Alt going down and coming up alone (the registry's double-tap).
+    const tapAlt = () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Alt", altKey: true, bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "Alt", bubbles: true }));
+    };
     const doubleTapAlt = async () => {
       await act(async () => {
-        window.dispatchEvent(new KeyboardEvent("keyup", { key: "Alt", bubbles: true }));
-        window.dispatchEvent(new KeyboardEvent("keyup", { key: "Alt", bubbles: true }));
+        tapAlt();
+        tapAlt();
       });
       await settle();
     };
@@ -818,11 +1094,97 @@ describe.if(hasDom)("review decision control (platform mode)", () => {
     await doubleTapAlt();
     // Agent spec, same annotation count — the flip swaps the spec, never the state.
     expect(primaryButton()!.textContent).toContain("Send Feedback");
-    expect(primaryButton()!.textContent).toContain("1");
 
     await doubleTapAlt();
     expect(primaryButton()!.textContent).toContain("Post Comments");
-    expect(primaryButton()!.textContent).toContain("1");
     expect(submissions).toHaveLength(0);
+
+    // ⌥F5 twice (Next change) and Alt+← twice (Back on Windows) hold Alt
+    // around another key: never a destination switch.
+    for (const key of ["F5", "ArrowLeft"]) {
+      await act(async () => {
+        for (let i = 0; i < 2; i += 1) {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Alt", altKey: true, bubbles: true }));
+          window.dispatchEvent(new KeyboardEvent("keydown", { key, code: key, altKey: true, bubbles: true }));
+          window.dispatchEvent(new KeyboardEvent("keyup", { key, code: key, altKey: true, bubbles: true }));
+          window.dispatchEvent(new KeyboardEvent("keyup", { key: "Alt", bubbles: true }));
+        }
+      });
+      await settle();
+      expect(primaryButton()!.textContent).toContain("Post Comments");
+    }
+  });
+});
+
+/**
+ * #1392 in code review: a send to a stopped server (or one that answered
+ * 500) used to set a "Failed to send" string nothing displayed, so the page
+ * looked the same as before the click. It must say the feedback was not sent
+ * and offer Retry and Copy feedback, with the review left as it was.
+ */
+describe.if(hasDom)("review: a send that does not reach Plannotator", () => {
+  // Sonner keeps earlier tests' toasts in its module store, so find this one
+  // by its title rather than taking the first toast on the page.
+  const failureToast = () =>
+    Array.from(document.querySelectorAll<HTMLElement>("[data-sonner-toast]"))
+      // A dismissed toast stays in the DOM while it animates out.
+      .filter((el) => el.getAttribute("data-removed") !== "true")
+      .find((el) => el.querySelector("[data-title]")?.textContent?.endsWith(" not sent"));
+  const toastButton = (label: string) =>
+    Array.from(failureToast()?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((b) => b.textContent === label);
+  const completionState = () => document.querySelector("[data-completion-state]")?.getAttribute("data-completion-state") ?? null;
+
+  async function waitFor(check: () => unknown, what: string): Promise<void> {
+    for (let attempt = 0; attempt < 40 && !check(); attempt += 1) await settle();
+    if (!check()) throw new Error(`timed out waiting for ${what}`);
+  }
+
+  test("Send Feedback with the server gone: the message, Copy feedback, then Retry sends it", async () => {
+    feedbackNetworkFailures = 1;
+    const clipboard = navigator.clipboard;
+    const copied: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (text: string) => void copied.push(text) },
+    });
+    try {
+      seededExternalAnnotations = [EXTERNAL_FINDING];
+      await mountReview();
+      await settle();
+      await settle();
+      expect(primaryButton()!.title).toContain("Send");
+      await act(async () => primaryButton()!.click());
+      await waitFor(failureToast, "the failure message");
+
+      expect(completionState()).toBeNull();
+      // Deliberate copy: the title says the feedback did not go out, and why.
+      expect(failureToast()!.textContent).toContain("Feedback not sent");
+      expect(failureToast()!.textContent).toContain("isn't running");
+
+      await act(async () => toastButton("Copy feedback")!.click());
+      await waitFor(() => copied.length > 0, "the copy");
+      // The same markdown the review's Copy feedback copies and the send carried.
+      expect(copied[0]).toBe(submissions[0]!.feedback!);
+
+      await act(async () => toastButton("Retry")!.click());
+      await waitFor(() => completionState(), "the completion screen");
+      expect(submissions).toHaveLength(2);
+      expect(submissions[1]!.feedback).toContain("still drops null");
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+    }
+  });
+
+  test("a bare Approve answered 500: Approval not sent, nothing to copy, no Approved screen", async () => {
+    failFeedbackPosts = 1;
+    await mountReview();
+    await act(async () => primaryButton()!.click());
+    await waitFor(failureToast, "the failure message");
+
+    expect(completionState()).toBeNull();
+    expect(failureToast()!.textContent).toContain("Approval not sent");
+    expect(failureToast()!.textContent).toContain("500");
+    expect(Boolean(toastButton("Copy feedback"))).toBe(false);
+    expect(primaryButton()!.title).toContain("Approve");
   });
 });
