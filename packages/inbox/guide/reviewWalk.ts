@@ -198,3 +198,33 @@ export function changeTarget(
   }
   return null;
 }
+
+/**
+ * Fork (CUSTOM-NAVIGATION.md): where Alt+↓ / Alt+↑ wrap to once `changeTarget` finds nothing that way: the first
+ * change of the first open file (`next`), or the last change of the last open file (`prev`). A folded file has none.
+ */
+export function edgeChange(
+  shells: readonly HTMLElement[],
+  changesOf: (shell: HTMLElement) => readonly DiffChange[],
+  readingLine: number,
+  direction: 'next' | 'prev',
+): ChangeSpot | null {
+  const forward = direction === 'next';
+  for (const shell of forward ? shells : [...shells].reverse()) {
+    if (isCollapsed(shell)) continue;
+    const changes = changesOf(shell);
+    const change = changes[forward ? 0 : changes.length - 1];
+    if (change) return spotOf(shell, change, readingLine);
+  }
+  return null;
+}
+
+/**
+ * Fork: the file Alt+→ / Alt+← open among `count` files from `origin` (stepOrigin; -1 above the first), wrapping at
+ * either end. Null with no files.
+ */
+export function wrapFileStep(direction: 'next' | 'prev', origin: number, count: number): number | null {
+  if (count === 0) return null;
+  if (direction === 'next') return origin + 1 >= count ? 0 : origin + 1;
+  return origin <= 0 ? count - 1 : origin - 1;
+}

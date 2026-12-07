@@ -392,6 +392,66 @@ describe.skipIf(!hasDom)('the review’s keys in the Inbox', () => {
     expect(reached).toEqual(['src/b.ts']);
   });
 
+  // Fork (CUSTOM-NAVIGATION.md): the Alt keys of the review app's custom scope.
+  test('Alt+↓ / Alt+↑ step through the changes and wrap at either end; never an Inbox key', async () => {
+    await mount();
+    press('ArrowDown', { altKey: true });
+    expect(scrollTop).toBe(100 - VIEW / 2);
+    press('ArrowDown', { altKey: true });
+    expect(scrollTop).toBe(650 - VIEW / 2);
+    // c is collapsed: past b's change the next is a's again.
+    expect(press('ArrowDown', { altKey: true }).defaultPrevented).toBe(true);
+    expect(scrollTop).toBe(100 - VIEW / 2);
+    // Before the first: the last open file's last change.
+    press('ArrowUp', { altKey: true });
+    expect(scrollTop).toBe(650 - VIEW / 2);
+    expect(reached).toEqual(['1,1', '1,1', '1,1', '1,1']);
+    expect(inbox).toEqual([]);
+  });
+
+  test('Alt+→ / Alt+← open the next / previous file in the rail’s order, wrapping', async () => {
+    await mount();
+    expect(press('ArrowRight', { altKey: true }).defaultPrevented).toBe(true);
+    press('ArrowRight', { altKey: true });
+    press('ArrowRight', { altKey: true });
+    expect(reached).toEqual(['src/b.ts', 'src/c.ts', 'src/a.ts']);
+    press('ArrowLeft', { altKey: true });
+    expect(reached.slice(3)).toEqual(['src/c.ts']);
+    expect(inbox).toEqual([]);
+  });
+
+  test('Alt+F (Option+F types ƒ) ticks Viewed by the physical F key, once while held; not without Viewed ticks', async () => {
+    await mount();
+    expect(press('ƒ', { altKey: true, code: 'KeyF' }).defaultPrevented).toBe(true);
+    press('ƒ', { altKey: true, code: 'KeyF', repeat: true });
+    expect(clicks).toEqual(['viewed src/a.ts']);
+    // Plain F is not it.
+    press('f');
+    expect(clicks).toEqual(['viewed src/a.ts']);
+    await mount(true, { viewed: false });
+    expect(press('ƒ', { altKey: true, code: 'KeyF' }).defaultPrevented).toBe(false);
+    expect(clicks).toEqual(['viewed src/a.ts']);
+  });
+
+  test('the Alt keys stand down while typing, with the review gone, and in a menu', async () => {
+    await mount();
+    const box = host.querySelector('[data-comment-box]')!;
+    for (const key of ['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft']) expect(press(key, { altKey: true }, box).defaultPrevented).toBe(false);
+    expect(press('ƒ', { altKey: true, code: 'KeyF' }, box).defaultPrevented).toBe(false);
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    const item = document.createElement('button');
+    menu.append(item);
+    document.body.append(menu);
+    expect(press('ArrowDown', { altKey: true }, item).defaultPrevented).toBe(false);
+    menu.remove();
+    await mount(false);
+    for (const key of ['ArrowDown', 'ArrowRight']) expect(press(key, { altKey: true }).defaultPrevented).toBe(false);
+    expect(press('ƒ', { altKey: true, code: 'KeyF' }).defaultPrevented).toBe(false);
+    expect(reached).toEqual([]);
+    expect(clicks).toEqual([]);
+  });
+
   test('typing in the comment box triggers none of them', async () => {
     await mount();
     const box = host.querySelector('[data-comment-box]')!;
@@ -434,6 +494,9 @@ describe.skipIf(!hasDom)('the review’s keys in the Inbox', () => {
     // A key the review does not take keeps its row.
     expect(mapRows()).toContain('inbox-thread.reply');
     expect(mapRows()).toContain('review-editor.toggleViewed');
+    // Fork: the Alt keys are listed too (Alt+F on V's row).
+    for (const row of ['review-custom-navigation.nextFile', 'review-custom-navigation.previousFile', 'review-custom-navigation.nextChange', 'review-custom-navigation.previousChange']) expect(mapRows()).toContain(row);
+    expect(document.querySelector('[data-map-row="review-editor.toggleViewed"] dd, [data-map-row="review-editor.toggleViewed"]')?.textContent).toMatch(/V.*(Alt|⌥|Option).*F/);
     // Only keys that do something here: not C (file comments) or A (staging).
     for (const row of ['review-all-files-diff.addFileComment', 'review-editor.stageFile', 'review-markdown-preview.cycleMarkdownView']) expect(mapRows()).not.toContain(row);
     // A review without Viewed ticks: V does nothing, so it is not listed.

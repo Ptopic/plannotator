@@ -25,6 +25,19 @@ All keys are listed in Settings → Shortcuts (scope `review-custom-navigation`,
 - `packages/review-editor/components/FileTree.tsx`: ignores Alt/Ctrl/Meta arrows.
 - `packages/ui/shortcuts.explorer.test.ts`: the explorer clash test now compares bindings per OS.
 
+## In the Inbox (PR / stack review pages, guided reviews)
+
+The same keys work on a review in the Inbox (`#prs&stack=…&layer=…`), through `packages/inbox/guide/ReviewKeys.tsx`
+(the Inbox's copy of the review app's keys, capture phase, `preventDefault`ed so the Inbox's own keys stand down):
+
+- Alt+Down / Alt+Up: upstream's N / Shift+N walk (`reviewWalk.ts` `changeTarget`), wrapping via `edgeChange`.
+- Alt+Right / Alt+Left: next / previous file shell in page order, which is the rail's tree order (`pulls/reviewFiles.ts`), wrapping (`wrapFileStep`). Files hidden from the page are skipped; the Inbox review has no "hide viewed" option.
+- Alt+F (physical KeyF): clicks the active file's Viewed, like V; only where the review has Viewed ticks.
+- Active only while a review is on screen and has the keys (`reviewKeysLive`: not in Details, a menu, a dialog, under a repository file); never while typing. Unlike the single keys, they still work with Single-key shortcuts off.
+- Listed in the `?` shortcut map's Code review group (Alt+F on V's row).
+- No change bar in the Inbox: the PR page draws one card per file, with no shared diff header.
+- The Inbox binds no Alt+arrow or Alt+F keys of its own, so there is no clash. Tests: `DOM_TESTS=1 bun test --isolate packages/inbox/guide/reviewKeys.test.tsx`.
+
 ## Build (Bun 1.3.14)
 
     bun install --frozen-lockfile

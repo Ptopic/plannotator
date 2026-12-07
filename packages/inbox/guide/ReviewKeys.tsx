@@ -19,6 +19,7 @@ import { getSingularPatch } from '@pierre/diffs';
 import {
   matchesShortcutBindingGroup,
   reviewAllFilesDiffShortcuts,
+  reviewCustomNavigationShortcuts,
   reviewExplorerShortcuts,
   reviewFileTreeShortcuts,
   resolveShortcutBindings,
@@ -31,6 +32,7 @@ import { parseDiffToFiles } from '@plannotator/guide-viewer/diffParser';
 import { codeReviewSurface, reviewEditorShortcuts } from '@plannotator/review-editor/shortcuts';
 import { findChangeElement, listDiffChanges, readingLineFor, renderedUnifiedRange, type DiffChange } from '@plannotator/review-editor/utils/changeNavigation';
 import { focusFileHeaderWhenLost } from '@plannotator/review-editor/utils/focusFileHeader';
+import { isViewedAliasKey } from '@plannotator/review-editor/utils/customNavigation';
 import { inboxAppShortcuts } from '../shortcuts/app.shortcuts';
 import { inOverlay, isComposingKey, isEditableTarget, keyTarget, modalOpen, singleKeysLive } from '../shortcuts/guards';
 import { claimReviewKeys, openReviewKeys, type OpenReviewKeys, type ReviewKeyRef } from '../shortcuts/review';
@@ -39,6 +41,7 @@ import {
   activeFile,
   changeTarget,
   collapseToggle,
+  edgeChange,
   fileShells,
   fileStep,
   isCollapsed,
@@ -47,6 +50,7 @@ import {
   stepOrigin,
   viewedToggle,
   viewOf,
+  wrapFileStep,
   type ChangeSpot,
   type FileStep,
 } from './reviewWalk';
@@ -58,8 +62,10 @@ export const REVIEW_KEY_SCOPES = {
   allFiles: inboxMatched(reviewAllFilesDiffShortcuts),
   editor: inboxMatched(reviewEditorShortcuts),
   explorer: inboxMatched(reviewExplorerShortcuts),
+  // Fork (CUSTOM-NAVIGATION.md): Alt+↓ / Alt+↑ (wrapping changes), Alt+→ / Alt+← (wrapping files), Alt+F (Viewed).
+  custom: inboxMatched(reviewCustomNavigationShortcuts),
 } as const;
-const { fileTree, allFiles, editor, explorer } = REVIEW_KEY_SCOPES;
+const { fileTree, allFiles, editor, explorer, custom } = REVIEW_KEY_SCOPES;
 
 /** The actions taken here: each acts, or (`inert`) has nothing to act on in the Inbox's review yet. */
 export const REVIEW_KEY_ACTIONS: readonly (ReviewKeyRef & { inert?: true })[] = [
@@ -76,6 +82,11 @@ export const REVIEW_KEY_ACTIONS: readonly (ReviewKeyRef & { inert?: true })[] = 
   { scope: allFiles, action: 'toggleCollapse' },
   { scope: allFiles, action: 'undoCollapse' },
   { scope: editor, action: 'toggleViewed' },
+  { scope: custom, action: 'nextChange' },
+  { scope: custom, action: 'previousChange' },
+  { scope: custom, action: 'nextFile' },
+  { scope: custom, action: 'previousFile' },
+  { scope: custom, action: 'toggleViewed' },
   { scope: allFiles, action: 'addFileComment', inert: true },
   { scope: editor, action: 'stageFile', inert: true },
 ];
@@ -89,11 +100,15 @@ function mapRows(viewed: boolean): (readonly ReviewKeyRef[])[] {
     [{ scope: fileTree, action: 'lastFile' }],
     [{ scope: allFiles, action: 'nextFile' }],
     [{ scope: allFiles, action: 'prevFile' }],
+    [{ scope: custom, action: 'nextFile' }],
+    [{ scope: custom, action: 'previousFile' }],
     [{ scope: editor, action: 'nextChange' }, { scope: explorer, action: 'nextChange' }],
     [{ scope: editor, action: 'prevChange' }, { scope: explorer, action: 'previousChange' }],
+    [{ scope: custom, action: 'nextChange' }],
+    [{ scope: custom, action: 'previousChange' }],
     [{ scope: allFiles, action: 'toggleCollapse' }],
     [{ scope: allFiles, action: 'undoCollapse' }],
-    ...(viewed ? [[{ scope: editor, action: 'toggleViewed' }]] : []),
+    ...(viewed ? [[{ scope: editor, action: 'toggleViewed' }, { scope: custom, action: 'toggleViewed' }]] : []),
   ];
 }
 
@@ -186,6 +201,18 @@ export function reviewKeyAllowed(event: KeyboardEvent, root: HTMLElement, scroll
   return reviewKeysLive(root, scroller, target);
 }
 
+/**
+ * Fork (CUSTOM-NAVIGATION.md): whether an Alt key of the review may act now. As `reviewKeyAllowed`, but a chord: on
+ * with Single-key shortcuts off (WCAG 2.1.4 is about single keys), and a focused tree or list does not keep it (none
+ * of them uses Alt). Never while typing or composing, and only while the review has the keys.
+ */
+export function reviewAltKeyAllowed(event: KeyboardEvent, root: HTMLElement, scroller: HTMLElement): boolean {
+  if (event.defaultPrevented || isComposingKey(event)) return false;
+  const target = keyTarget(event);
+  if (target && isEditableTarget(target)) return false;
+  return reviewKeysLive(root, scroller, target);
+}
+
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
 interface Layout {
@@ -274,10 +301,12 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
   useEffect(() => claimReviewKeys(claim), [claim]);
 
   const rootOf = (): HTMLElement | null => marker.current?.closest<HTMLElement>(REVIEW_ROOT) ?? marker.current?.parentElement ?? null;
-  const take = (act: (root: HTMLElement, event: KeyboardEvent) => void, { once = false } = {}): ShortcutHandlerConfig => ({
+  const take = (act: (root: HTMLElement, event: KeyboardEvent) => void, { once = false, chord = false } = {}): ShortcutHandlerConfig => ({
     when: (event) => {
       const root = rootOf();
-      if (!root || openReviewKeys() !== claimRef.current || endsSequence(event, keys.current.before)) return false;
+      if (!root || openReviewKeys() !== claimRef.current) return false;
+      if (chord) return reviewAltKeyAllowed(event, root, layoutOf(root).scroller);
+      if (endsSequence(event, keys.current.before)) return false;
       return reviewKeyAllowed(event, root, layoutOf(root).scroller);
     },
     handle: (event) => {
@@ -305,15 +334,28 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
       focusFileHeaderWhenLost(pathOf(shells[target]!));
     });
 
+  /** Fork: Alt+→ / Alt+← open the next / previous file in the rail's (tree) order, wrapping at either end. */
+  const toFileWrapping = (direction: 'next' | 'prev') =>
+    take((root) => {
+      seek.current++;
+      seeking.current = false;
+      const { shells, view, scroller } = layoutOf(root);
+      const origin = stepOrigin(spans(shells), view, scroller.scrollTop <= 1);
+      const target = wrapFileStep(direction, origin, shells.length);
+      if (target === null) return;
+      reach(shells[target]!);
+      focusFileHeaderWhenLost(pathOf(shells[target]!));
+    }, { chord: true });
+
   /** The file X and V act on: the top-most on screen, as the review app's active file. */
-  const onActive = (act: (shell: HTMLElement) => void) =>
+  const onActive = (act: (shell: HTMLElement) => void, { chord = false } = {}) =>
     take(
       (root) => {
         const { shells, view } = layoutOf(root);
         const at = activeFile(spans(shells), view);
         if (at !== -1) act(shells[at]!);
       },
-      { once: true },
+      { once: true, chord },
     );
 
   const reopen = take((root) => {
@@ -331,7 +373,7 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
    * is brought on screen: its file first, then on toward its row until it is drawn. A held key steps only once the
    * step before it has landed, as the review app's queue does.
    */
-  const toChange = (direction: 'next' | 'prev') =>
+  const toChange = (direction: 'next' | 'prev', wrap = false) =>
     take((root, event) => {
       if (event.repeat && seeking.current) return;
       const token = ++seek.current;
@@ -346,7 +388,10 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
       const lastChange = last && shells.includes(last.shell) ? changes(pathOf(last.shell)).find((change) => change.unifiedIndex === last.index) : undefined;
       const lastRect = lastChange ? findChangeElement(last!.shell, lastChange)?.getBoundingClientRect() : undefined;
       const from = lastRect && lastRect.bottom > view.top && lastRect.top < view.bottom ? last : null;
-      const spot = changeTarget(shells, (shell) => changes(pathOf(shell)), readingLineFor(view, direction, scroll), direction, from);
+      const readingLine = readingLineFor(view, direction, scroll);
+      // Fork: Alt+↓ / Alt+↑ wrap to the first / last change once there is none that way.
+      const spot = changeTarget(shells, (shell) => changes(pathOf(shell)), readingLine, direction, from)
+        ?? (wrap ? edgeChange(shells, (shell) => changes(pathOf(shell)), readingLine, direction) : null);
       if (!spot) return;
       cursor.current = { shell: spot.shell, index: spot.change.unifiedIndex };
       if (spot.el) {
@@ -357,7 +402,7 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
       void bringOn(spot, scroller, () => token === seek.current).finally(() => {
         if (token === seek.current) seeking.current = false;
       });
-    });
+    }, { chord: wrap });
 
   const fileHandlers = { nextFile: toFile('next'), prevFile: toFile('prev') };
   useShortcutScope({ scope: fileTree, capture: true, handlers: { ...fileHandlers, firstFile: toFile('first'), lastFile: toFile('last') } });
@@ -385,6 +430,29 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
     },
   });
   useShortcutScope({ scope: explorer, capture: true, handlers: { nextChange: toChange('next'), previousChange: toChange('prev') } });
+  // Fork (CUSTOM-NAVIGATION.md). Alt+F goes by the physical F key (Option+F types ƒ on macOS, other layouts
+  // something else), so it has its own listener rather than the scope's character match.
+  useShortcutScope({
+    scope: custom,
+    capture: true,
+    handlers: {
+      nextChange: toChange('next', true),
+      previousChange: toChange('prev', true),
+      nextFile: toFileWrapping('next'),
+      previousFile: toFileWrapping('prev'),
+    },
+  });
+  const viewedChord = useRef<ShortcutHandlerConfig | null>(null);
+  viewedChord.current = viewed ? onActive((shell) => viewedToggle(shell)?.click(), { chord: true }) : null;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const config = viewedChord.current;
+      if (!config || !isViewedAliasKey(event) || !config.when!(event)) return;
+      config.handle(event);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
 
   return <span ref={marker} hidden data-review-keys="" />;
 }
