@@ -108,13 +108,14 @@ describe('shortcuts', () => {
     expect(getShortcut(annotateSettingsShortcutRegistry, 'annotate-sidebar', 'toggleContents')?.description).toBe('Toggle Contents sidebar');
 
     expect(reviewSections.map(section => section.title)).toEqual([
+      'File Navigation',
       'Actions',
       'Search',
       'Layout',
       'File Actions',
       'History',
-      'File Navigation',
       'All-Files View',
+      'Change Navigation',
       'Annotations',
       'Suggestion Editor',
       'AI Assistant',

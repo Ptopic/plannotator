@@ -12,6 +12,8 @@ import { buildCodeNavRequest } from '../utils/buildCodeNavRequest';
 import { ToolbarHost, type ToolbarHostHandle } from './ToolbarHost';
 import { OverlayScrollArea } from '@plannotator/ui/components/OverlayScrollArea';
 import { useOverlayViewport } from '@plannotator/ui/hooks/useOverlayViewport';
+import { ChangeNavigation } from './ChangeNavigation';
+import { getChangeTargets, type ChangeTarget } from '../utils/changeNavigation';
 import { FileHeader } from './FileHeader';
 import { BinaryFileNotice } from './BinaryFileNotice';
 import { FileCommentBanner } from './FileCommentBanner';
@@ -290,6 +292,8 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
   onTokenHoverEnter,
   onTokenHoverLeave,
 }) => {
+  const [changeTarget, setChangeTarget] = useState<ChangeTarget | null>(null);
+  const changeTargets = useMemo(() => getChangeTargets([{ path: filePath, patch }]), [filePath, patch]);
   const pierreTheme = usePierreTheme({ fontFamily, fontSize, compactTouchLayout });
   // Worker-pool highlighting: keep the pool's theme pair in step with the UI
   // theme. (No mount gating here — the single-file panel renders one diff;
@@ -588,6 +592,23 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
     };
   }, [pendingSelection, filePath, augmentedDiff, viewport]);
 
+  // Navigate by the requested row, not the previous selection's asynchronously
+  // painted highlight. Rapid next/previous presses must land on the latest target.
+  useEffect(() => {
+    if (!changeTarget || changeTarget.filePath !== filePath || !isFocused || !viewport) return;
+    let frame = 0;
+    let attempts = 0;
+    const type = changeTarget.side === 'additions' ? 'addition' : 'deletion';
+    const selector = `[data-line="${changeTarget.lineNumber}"][data-line-type="${type}"], [data-line="${changeTarget.lineNumber}"][data-line-type="change-${type}"]`;
+    const scroll = () => {
+      const row = getSearchRoots(viewport).map(root => root.querySelector(selector)).find(Boolean);
+      if (row) row.scrollIntoView({ block: 'center', inline: 'nearest' });
+      else if (++attempts < 30) frame = requestAnimationFrame(scroll);
+    };
+    frame = requestAnimationFrame(scroll);
+    return () => cancelAnimationFrame(frame);
+  }, [changeTarget, filePath, isFocused, viewport, augmentedDiff]);
+
   // Map annotations to @pierre/diffs format
   const lineAnnotations = useMemo(() => {
     return annotations
@@ -819,6 +840,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
         onFileComment={setFileCommentAnchor}
       />
 
+      {!collapsed && <ChangeNavigation targets={changeTargets} enabled={isFocused} onNavigate={(target) => setChangeTarget({ ...target })} />}
       {!collapsed && <OverlayScrollArea
         className={`flex-1 min-h-0 relative ${isDraggingSplit ? 'select-none' : ''}`}
         overflowX="scroll"

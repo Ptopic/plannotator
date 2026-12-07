@@ -7,6 +7,7 @@ import {
   historyShortcuts,
   reviewAiShortcuts,
   reviewAllFilesDiffShortcuts,
+  reviewChangeNavigationShortcuts,
   reviewAnnotationToolbarShortcuts,
   reviewFileTreeShortcuts,
   reviewPrCommentsShortcuts,
@@ -19,6 +20,18 @@ export const reviewEditorShortcuts = defineShortcutScope({
   id: 'review-editor',
   title: 'Review Editor',
   shortcuts: {
+    nextFile: {
+      description: 'Open next file',
+      bindings: ['Alt+ArrowRight'],
+      section: 'File Navigation',
+      preventDefault: true,
+    },
+    previousFile: {
+      description: 'Open previous file',
+      bindings: ['Alt+ArrowLeft'],
+      section: 'File Navigation',
+      preventDefault: true,
+    },
     submit: {
       description: 'Approve / Send feedback, whichever the header shows',
       bindings: ['Mod+Enter'],
@@ -92,7 +105,7 @@ export const reviewEditorShortcuts = defineShortcutScope({
     },
     toggleViewed: {
       description: 'Toggle file viewed',
-      bindings: ['V'],
+      bindings: ['V', 'Alt+F'],
       section: 'File Actions',
       hint: 'Marks the active diff file as viewed (and auto-collapses in all-files view).',
       displayOrder: 10,
@@ -116,6 +129,7 @@ export const reviewSettingsShortcutRegistry = createShortcutRegistry([
   historyShortcuts,
   reviewFileTreeShortcuts,
   reviewAllFilesDiffShortcuts,
+  reviewChangeNavigationShortcuts,
   reviewAnnotationToolbarShortcuts,
   reviewSuggestionModalShortcuts,
   reviewAiShortcuts,

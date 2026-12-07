@@ -388,7 +388,7 @@ export const SectionsPanel: React.FC<SectionsPanelProps> = ({
   useEffect(() => {
     if (enableKeyboardNav === false) return;
     const handler = (e: KeyboardEvent) => {
-      if (searchQuery.trim()) return; // search results own the panel
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || searchQuery.trim()) return; // modified arrows belong to change navigation
       // composedPath()[0] pierces shadow DOM (same guard as AllFilesCodeView):
       // window-level e.target retargets to the shadow HOST, so keystrokes in
       // the Pierre editor's contenteditable (edit sessions) would otherwise

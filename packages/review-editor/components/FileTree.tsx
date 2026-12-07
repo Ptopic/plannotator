@@ -218,7 +218,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
   // Keyboard navigation: j/k or arrow keys
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (!enableKeyboardNav || e.defaultPrevented) return;
+      if (!enableKeyboardNav || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
 
       // Don't interfere with input fields. composedPath()[0] pierces shadow DOM
       // (same guard as AllFilesCodeView): window-level e.target retargets to the

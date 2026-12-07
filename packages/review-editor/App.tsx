@@ -72,6 +72,8 @@ import { useEditorAnnotations } from '@plannotator/ui/hooks/useEditorAnnotations
 import { useExternalAnnotations } from '@plannotator/ui/hooks/useExternalAnnotations';
 import { useUndoHistory } from '@plannotator/ui/hooks/useUndoHistory';
 import { useHistoryShortcuts } from '@plannotator/ui/shortcuts';
+import { useReviewEditorShortcuts } from './shortcuts';
+import { buildFileTree, getVisualFileOrder } from './utils/buildFileTree';
 import {
   applyCollectionMutations,
   hasActiveHistoryOverlay,
@@ -2404,6 +2406,34 @@ const ReviewApp: React.FC = () => {
     openDiffFile(file.path);
   }, [files, openDiffFile]);
 
+  const fileNavigationOrder = useMemo(() => getVisualFileOrder(buildFileTree(files)), [files]);
+  const canNavigateFile = (event: KeyboardEvent) => {
+    if (!fileNavigationOrder.some(index => !hideViewedFiles || !viewedFiles.has(files[index].path)) || guideOpen || event.defaultPrevented || hasActiveHistoryOverlay(document)) return false;
+    const target = (event.composedPath()[0] ?? event.target) as HTMLElement | null;
+    return !isTypingTarget(target) && !target?.closest?.('[role="menu"], [role="listbox"], [data-history-owner="edit-session"]');
+  };
+  const navigateFile = (direction: 1 | -1) => {
+    const current = isAllFilesActive && allFilesVisibleFile
+      ? files.findIndex(file => file.path === allFilesVisibleFile)
+      : activeFileIndex;
+    let position = fileNavigationOrder.indexOf(current);
+    if (position < 0) position = direction === 1 ? -1 : 0;
+    for (let step = 0; step < fileNavigationOrder.length; step++) {
+      position = (position + direction + fileNavigationOrder.length) % fileNavigationOrder.length;
+      const index = fileNavigationOrder[position];
+      if (!hideViewedFiles || !viewedFiles.has(files[index].path)) {
+        handleFilePreview(index);
+        return;
+      }
+    }
+  };
+  useReviewEditorShortcuts({
+    handlers: {
+      nextFile: { when: canNavigateFile, handle: () => navigateFile(1) },
+      previousFile: { when: canNavigateFile, handle: () => navigateFile(-1) },
+    },
+  });
+
   // Double-click currently behaves the same as single-click.
   const handleFilePinned = useCallback((index: number) => {
     const file = files[index];
@@ -2610,7 +2640,9 @@ const ReviewApp: React.FC = () => {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.shiftKey || isTypingTarget(e.target)) return;
+      const altF = e.altKey && (e.code === 'KeyF' || e.key.toLowerCase() === 'f');
+      const target = (e.composedPath()[0] ?? e.target) as HTMLElement | null;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || (e.altKey && !altF) || isTypingTarget(target) || hasActiveHistoryOverlay(document)) return;
       // The guide takeover only CSS-hides the dock, so a diff panel can still
       // be "active" underneath — without this gate, bare `a`/`v` while
       // reading the guide would stage/mark-viewed that hidden file. The
@@ -2620,7 +2652,7 @@ const ReviewApp: React.FC = () => {
       const filePath = files[activeFileIndex]?.path;
       if (!filePath) return;
 
-      if (e.key === 'v') {
+      if (e.key === 'v' || altF) {
         e.preventDefault();
         handleToggleViewed(filePath);
       } else if (e.key === 'a' && isPathStageable(filePath)) {

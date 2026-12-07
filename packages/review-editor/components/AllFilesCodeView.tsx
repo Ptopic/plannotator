@@ -22,6 +22,7 @@ import type {
   TokenAnnotationMeta,
 } from '@plannotator/ui/types';
 import { CommentPopover } from '@plannotator/ui/components/CommentPopover';
+import { hasActiveHistoryOverlay } from '@plannotator/ui/utils/undoHistory';
 import { usePierreTheme } from '../hooks/usePierreTheme';
 import { useIsWorkerPoolReadyOrDisabled, useWorkerPoolThemeSync } from '../workerPool';
 import type { DiffFile, AnnotationScrollTarget } from '../types';
@@ -36,6 +37,8 @@ import {
 } from '../utils/lineSelectionBehavior';
 import { isContentlessBinaryPatch, isOversizedReviewStubPatch } from '@plannotator/shared/diff-paths';
 import { OversizedFileNotice } from './OversizedFileNotice';
+import { ChangeNavigation } from './ChangeNavigation';
+import { getChangeTargets, type ChangeTarget } from '../utils/changeNavigation';
 import { ToolbarHost, type ToolbarHostHandle } from './ToolbarHost';
 import { FileHeader } from './FileHeader';
 import { BinaryFileNotice } from './BinaryFileNotice';
@@ -2257,7 +2260,8 @@ export const AllFilesCodeView: React.FC<AllFilesCodeViewProps> = ({
           el.isContentEditable)
       )
         return;
-      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const altF = e.altKey && (e.code === 'KeyF' || e.key.toLowerCase() === 'f');
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || (e.altKey && !altF) || hasActiveHistoryOverlay(document)) return;
       if (orderedItemIds.length === 0) return;
 
       // The item the user is currently reading (active-file tracking).
@@ -2303,7 +2307,7 @@ export const AllFilesCodeView: React.FC<AllFilesCodeViewProps> = ({
       }
 
       // v — toggle viewed (and collapse on mark-viewed) for the current file.
-      if (e.key === 'v' && currentPath && currentId) {
+      if ((e.key === 'v' || altF) && currentPath && currentId) {
         e.preventDefault();
         handleToggleViewedAndCollapse(currentPath, currentId);
         return;
@@ -2597,6 +2601,24 @@ export const AllFilesCodeView: React.FC<AllFilesCodeViewProps> = ({
     ],
   );
 
+  const changeTargets = useMemo(() => getChangeTargets(files), [files]);
+  const navigateChange = useCallback((target: ChangeTarget) => {
+    const id = filePathToItemId.get(target.filePath);
+    const viewer = viewerRef.current;
+    if (!id || !viewer) return;
+    const item = viewer.getItem(id);
+    if (item?.collapsed) {
+      item.collapsed = false;
+      item.version = (item.version ?? 0) + 1;
+      viewer.updateItem(item);
+      syncAllCollapsedMirror();
+      reportFileCollapsed(id, false);
+    }
+    requestAnimationFrame(() => viewerRef.current?.scrollTo({
+      type: 'line', id, lineNumber: target.lineNumber, side: target.side, align: 'center',
+    }));
+  }, [filePathToItemId, syncAllCollapsedMirror, reportFileCollapsed]);
+
   // After all hooks: hold the surface until the worker pool can take the
   // first tokenization wave (≈100-300ms once per session; instant after).
   if (!workerPoolReady) {
@@ -2638,9 +2660,11 @@ export const AllFilesCodeView: React.FC<AllFilesCodeViewProps> = ({
 
   return (
     <div
-      className="relative h-full"
+      className="relative h-full flex flex-col"
       data-history-owner={editSession.editingItemId ? 'edit-session' : undefined}
     >
+      <ChangeNavigation targets={changeTargets} enabled={isActive && !editSession.editingItemId} onNavigate={navigateChange} />
+      <div className="relative flex-1 min-h-0">
       {/* EditProvider only mounts when the experimental flag is on; its
           factory declines attaches until the lazy editor chunk has loaded
           (the chunk loads on first Edit click, never before). */}
@@ -2649,6 +2673,8 @@ export const AllFilesCodeView: React.FC<AllFilesCodeViewProps> = ({
       ) : (
         codeView
       )}
+
+      </div>
 
       {/* Leading content (commit description card) lives INSIDE the scroll
           container at content-top: absolutely positioned children of a scroller
