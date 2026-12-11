@@ -114,6 +114,8 @@ function mapRows(viewed: boolean): (readonly ReviewKeyRef[])[] {
 const CLAIMED = new Set(REVIEW_KEY_ACTIONS.flatMap((ref) => resolveShortcutBindings(ref.scope.shortcuts[ref.action]!)));
 
 /** The review the keys act on: the PR page or the guided review, else the element the keys are drawn in. */
+/** Fork: how long a file jumped to holds the rail's mark before it is on screen (ReviewKeys `onFileInView`). */
+const JUMP_HOLD_MS = 1500;
 const REVIEW_ROOT = '[data-pull-review], [data-review-message]';
 /** Keys that move the page on their own: a widget that uses them keeps them (a tree, a menu, a slider, the rail). */
 const PAGE_KEYS = new Set(['ArrowDown', 'ArrowUp', 'Home', 'End']);
@@ -261,9 +263,18 @@ export interface ReviewKeysProps {
   diff: string;
   /** Whether the review has Viewed ticks (V's control). */
   viewed: boolean;
+  /**
+   * Fork (CUSTOM-NAVIGATION.md): told the file being read whenever it changes (scrolling, a file or change key, a pick
+   * in the rail), for the rail's tree to mark. The top-most file on screen (`activeFile`, the file X and V act on),
+   * except right after a jump: the file jumped to holds until it has been on screen and left it (a short last file can
+   * never reach the top).
+   */
+  onFileInView?: (path: string) => void;
+  /** The file the page was last sent to from outside (a pick in the rail): it holds as a key's jump does. */
+  revealed?: { path: string } | null;
 }
 
-export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
+export function ReviewKeys({ diff, viewed, onFileInView, revealed }: ReviewKeysProps) {
   const marker = useRef<HTMLSpanElement>(null);
   const changes = useMemo(() => changesByPath(diff), [diff]);
   /** The change the last N or Shift+N landed on: the next step goes on from it while it is on screen. */
@@ -329,10 +340,68 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
       const target = fileStep(step, origin, shells.length);
       // J (Alt+→) in the last file, K (Alt+←) in the first: there is no other file that way, so the page stays where it is.
       if (target === null || ((step === 'next' || step === 'prev') && target === origin)) return;
+      jumpTo(pathOf(shells[target]!));
       reach(shells[target]!);
       // As the review app's file keys do (FileTree): the keyboard lands on the file's header.
       focusFileHeaderWhenLost(pathOf(shells[target]!));
     }, { chord });
+
+  // Fork (CUSTOM-NAVIGATION.md): the file being read, for the rail's tree (onFileInView).
+  const told = useRef(onFileInView);
+  told.current = onFileInView;
+  const lastTold = useRef<string | null>(null);
+  const jumpedTo = useRef<{ path: string; seen: boolean; at: number } | null>(null);
+  const inViewFrame = useRef(0);
+  const tellInView = () => {
+    const root = rootOf();
+    if (!root || !told.current) return;
+    const { shells, view } = layoutOf(root);
+    const rects = spans(shells);
+    let path: string | null = null;
+    const jump = jumpedTo.current;
+    if (jump) {
+      const at = shells.findIndex((shell) => pathOf(shell) === jump.path);
+      const shown = at >= 0 && rects[at]!.bottom > view.top && rects[at]!.top < view.bottom;
+      if (shown) jump.seen = true;
+      // Not on screen yet: the page is on its way there (a smooth scroll, a file still drawing), for a moment.
+      if (shown || (!jump.seen && Date.now() - jump.at < JUMP_HOLD_MS)) path = jump.path;
+      else jumpedTo.current = null;
+    }
+    if (path === null) {
+      const at = activeFile(rects, view);
+      if (at >= 0) path = pathOf(shells[at]!);
+    }
+    if (path === null || path === lastTold.current) return;
+    lastTold.current = path;
+    told.current(path);
+  };
+  const tellInViewSoon = () => {
+    if (typeof requestAnimationFrame === 'undefined') return tellInView();
+    if (inViewFrame.current) return;
+    inViewFrame.current = requestAnimationFrame(() => {
+      inViewFrame.current = 0;
+      tellInView();
+    });
+  };
+  const jumpTo = (path: string) => {
+    jumpedTo.current = { path, seen: false, at: Date.now() };
+    tellInViewSoon();
+  };
+  useEffect(() => {
+    // Scrolls do not bubble: the capture phase hears the review's scroller, whichever element it is. Any scroll asks
+    // once per frame; the answer is read off the page then, so another scroller (the rail's) changes nothing.
+    const onScroll = () => tellInViewSoon();
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    tellInViewSoon();
+    return () => {
+      document.removeEventListener('scroll', onScroll, { capture: true });
+      cancelAnimationFrame(inViewFrame.current);
+      inViewFrame.current = 0;
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (revealed) jumpTo(revealed.path);
+  }, [revealed]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** The file X and V act on: the top-most on screen, as the review app's active file. */
   const onActive = (act: (shell: HTMLElement) => void, { chord = false } = {}) =>

@@ -48,6 +48,8 @@ const viewerState = {
   height: VIEWPORT_HEIGHT,
   // Overridable so a shorter (filtered) list can be laid out.
   tops: ITEM_TOPS,
+  // The items CodeView has drawn (its virtualization window); null: every item.
+  rendered: null as string[] | null,
 };
 let emitScroll: ((position: number) => void) | null = null;
 let lastCodeViewProps: Record<string, unknown> | null = null;
@@ -112,7 +114,7 @@ mock.module('@pierre/diffs/react', () => ({
       getInstance: () => ({
         // Every item is "rendered" — this fake has no virtualization window,
         // which is what the active-file loop actually walks.
-        getRenderedItems: () => [...itemsRef.current.keys()].map((id) => ({ id })),
+        getRenderedItems: () => (viewerState.rendered ?? [...itemsRef.current.keys()]).map((id) => ({ id })),
         getScrollTop: () => viewerState.scrollTop,
         getScrollHeight: () => viewerState.scrollHeight,
         getHeight: () => viewerState.height,
@@ -215,6 +217,7 @@ afterEach(async () => {
   viewerState.scrollHeight = SCROLL_HEIGHT;
   viewerState.height = VIEWPORT_HEIGHT;
   viewerState.tops = ITEM_TOPS;
+  viewerState.rendered = null;
 });
 
 afterAll(() => {
@@ -424,6 +427,25 @@ describe.if(hasDom)('AllFilesCodeView auto-view emission', () => {
     await scrollTo(1000);
     await scrollTo(2500);
     expect(passed).toEqual([]);
+  });
+
+  // Fork (CUSTOM-NAVIGATION.md): the tree marks this file, so a stale answer shows.
+  test('after a jump the file in view is read off the whole list, not the window CodeView has not redrawn yet', async () => {
+    const reports: Array<string | null> = [];
+    await render({ onVisibleFileChange: (path) => reports.push(path) });
+    expect(reports.at(-1)).toBe('a.ts');
+    // To the bottom while the drawn window is still the top's (a.ts, b.ts): the last file, not b.ts.
+    viewerState.rendered = ['a.ts', 'b.ts'];
+    await scrollTo(SCROLL_HEIGHT - VIEWPORT_HEIGHT);
+    expect(reports.at(-1)).toBe('c.ts');
+    // Back to the top while the drawn window is still the bottom's (c.ts): the first file.
+    viewerState.rendered = ['c.ts'];
+    await scrollTo(0);
+    expect(reports.at(-1)).toBe('a.ts');
+    // Mid-list with a window from elsewhere: the file at the reading line.
+    viewerState.rendered = ['a.ts'];
+    await scrollTo(1200);
+    expect(reports.at(-1)).toBe('b.ts');
   });
 
   test('without the handler the component behaves exactly as before', async () => {

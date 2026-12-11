@@ -99,14 +99,17 @@ export const RepoTreeView: React.FC<RepoTreeViewProps> = (props) => {
     const { props: p, changedIndex: index } = live.current;
     if (row.kind === 'directory') {
       const counts = folderCounts.current.get(dirPath(row.path));
-      return counts ? { trail: countParts(counts.additions, counts.deletions) } : null;
+      // Fork (CUSTOM-NAVIGATION.md): a folded folder holding the open file carries the lighter mark, as in Changes.
+      const tone = !row.isExpanded && p.activePath?.startsWith(dirPath(row.path)) ? 'holds-active' : undefined;
+      return counts ? { trail: countParts(counts.additions, counts.deletions), tone } : tone ? { tone } : null;
     }
     if (row.name === LOADING) return { tone: 'loading' };
     const at = index.get(row.path);
     const onDisk = p.repo.onDisk[row.path];
     const mark = onDisk ? { text: '\u25cf', color: 'var(--warning)', title: ON_DISK_TITLES[onDisk] } : notePart(row.path, p);
-    if (at !== undefined) return fileRowParts(p.files[at], p, mark);
-    return { title: row.path, trail: mark ? [mark] : [] };
+    const parts: FileTreeRowParts = at !== undefined ? fileRowParts(p.files[at], p, mark) : { title: row.path, trail: mark ? [mark] : [] };
+    // Fork (CUSTOM-NAVIGATION.md): the file shown in the main view.
+    return row.path === p.activePath ? { ...parts, tone: 'active' } : parts;
   };
 
   const gitStatus = useMemo(() => {
@@ -185,7 +188,7 @@ export const RepoTreeView: React.FC<RepoTreeViewProps> = (props) => {
 
   useEffect(() => {
     model.refreshRows();
-  }, [model, props.viewedFiles, props.stagedFiles, props.annotationCounts, props.markdownPreviewedPaths, props.showViewedControls, props.threadCount, props.fileLead, repo.onDisk, files]);
+  }, [model, activePath, props.viewedFiles, props.stagedFiles, props.annotationCounts, props.markdownPreviewedPaths, props.showViewedControls, props.threadCount, props.fileLead, repo.onDisk, files]);
 
   const openFocused = useCallback(() => {
     const focused = model.getFocusedPath();

@@ -741,6 +741,10 @@ function LayerReview({ model, modelError, stackId, layerKey, scope: asked, onLay
   const toggleViewed = useCallback((path: string) => write({ viewed: viewed.includes(path) ? viewed.filter((p) => p !== path) : [...viewed, path] }), [viewed, comments]); // eslint-disable-line react-hooks/exhaustive-deps
   const [reveal, setReveal] = useState<{ path: string; token: number } | null>(null);
   const move = (path: string) => setReveal((was) => ({ path, token: (was?.token ?? 0) + 1 }));
+  // Fork (CUSTOM-NAVIGATION.md): the file being read, which the rail's trees mark (ReviewKeys `onFileInView`): it
+  // follows scrolling and the file keys, where `reveal` is only where the page was last sent.
+  const [inView, setInView] = useState<string | null>(null);
+  const markedPath = inView ?? reveal?.path ?? null;
   // The rail's Changes | All files (the review app's switch, remembered as it remembers it). All files is the
   // repository at the head the patch on screen was read at (else the list's); with no head known it is not offered.
   const [treeScope, setTreeScope] = useTreeScope();
@@ -749,6 +753,7 @@ function LayerReview({ model, modelError, stackId, layerKey, scope: asked, onLay
   // A file of the repository the PR does not change, shown whole in place of the diff.
   const [repoOpen, setRepoOpen] = useState<string | null>(null);
   useEffect(() => setRepoOpen(null), [layerKey, scope, repoSha]);
+  useEffect(() => setInView(null), [layerKey, scope]);
   // A file picked in the rail. From the sheet it closes, showing the file, and focus goes back to its button; arrowing
   // through the rows only shows each file.
   const pickFile = (path: string, how?: { via: 'focus' }) => {
@@ -958,7 +963,7 @@ function LayerReview({ model, modelError, stackId, layerKey, scope: asked, onLay
             files={files}
             viewed={viewedSet}
             comments={comments}
-            activePath={reveal?.path ?? null}
+            activePath={markedPath}
             openPath={repoOpen}
             head={filesHead}
             onSelect={pickFile}
@@ -975,7 +980,7 @@ function LayerReview({ model, modelError, stackId, layerKey, scope: asked, onLay
             showViewed
             comments={comments}
             threadCount={threadCount}
-            activePath={reveal?.path ?? null}
+            activePath={markedPath}
             head={filesHead}
             onSelect={pickFile}
             handleRef={changesTree}
@@ -1173,7 +1178,7 @@ function LayerReview({ model, modelError, stackId, layerKey, scope: asked, onLay
             // same code keeps it, whatever the head reads said. The reader is a chunk loaded on first use: one that cannot
             // arrive says so here.
             <ReaderPart key={diff?.patch} diff={snapshot.review.rawPatch} images={images}>
-              <ReviewKeysHere diff={snapshot.review.rawPatch} viewed />
+              <ReviewKeysHere diff={snapshot.review.rawPatch} viewed onFileInView={setInView} revealed={reveal} />
               <OpenInCodeSpans scope={{ repo: repoKey ?? '', pull: layerKey }} on={!!repoKey}>
                 <GuideReader
                   bare

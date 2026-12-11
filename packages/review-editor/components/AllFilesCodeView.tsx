@@ -3843,18 +3843,25 @@ const AllFilesCodeViewBody: React.FC<AllFilesCodeViewProps> = ({
   const reportVisibleFile = useStableCallback(() => {
     const viewer = viewerRef.current?.getInstance();
     if (viewer == null) return;
-    const rendered = viewer.getRenderedItems();
-    if (rendered.length === 0) return;
+    // Nothing drawn yet: CodeView has not laid out its first window.
+    if (viewer.getRenderedItems().length === 0 || orderedItemIds.length === 0) return;
     const scrollTop = viewer.getScrollTop();
     const isCollapsed = (itemId: string) => viewerRef.current?.getItem(itemId)?.collapsed === true;
-    // The active file is the last rendered item whose top is at or above the
-    // current scroll position (with a small threshold), i.e. the file the user
-    // is currently reading. Falls back to the first rendered item.
-    let bestId = rendered[0].id;
-    for (const renderedItem of rendered) {
-      const top = viewer.getTopForItem(renderedItem.id);
+    // The active file is the last item whose top is at or above the current
+    // scroll position (with a small threshold), i.e. the file the user is
+    // currently reading; the first item when none is. Walks EVERY item in
+    // order (getTopForItem is defined for all of them), not the rendered
+    // window: this runs in a frame queued by the scroll event, before
+    // CodeView's own render moves its window, so after a jump the rendered
+    // items are still the old place's (to the bottom: the file before the
+    // last; back to the top: a file from the bottom), and with no further
+    // scroll event nothing ever corrected it.
+    let bestId = orderedItemIds[0]!;
+    for (const itemId of orderedItemIds) {
+      const top = viewer.getTopForItem(itemId);
       if (top == null) continue;
-      if (top <= scrollTop + 50) bestId = renderedItem.id;
+      if (top > scrollTop + 50) break;
+      bestId = itemId;
     }
     // At-bottom override (legacy parity): a short final file pinned at the
     // container bottom never gets its top above scrollTop+threshold, so the
@@ -3865,7 +3872,7 @@ const AllFilesCodeViewBody: React.FC<AllFilesCodeViewProps> = ({
     const atBottom =
       viewer.getScrollTop() + viewer.getHeight() >= viewer.getScrollHeight() - 2;
     if (atBottom) {
-      bestId = rendered[rendered.length - 1].id;
+      bestId = orderedItemIds[orderedItemIds.length - 1]!;
     }
     const path = itemIdToFilePath.get(bestId) ?? null;
     visibleOffsetRef.current = Math.max(0, scrollTop - (viewer.getTopForItem(bestId) ?? scrollTop));
