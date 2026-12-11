@@ -4384,6 +4384,8 @@ const AllFilesCodeViewBody: React.FC<AllFilesCodeViewProps> = ({
       } else {
         targetIdx = currentIdx > 0 ? currentIdx - 1 : 0;
       }
+      // Fork (CUSTOM-NAVIGATION.md): `]` in the last file, `[` in the first: nowhere to go, so the view stays put.
+      if (targetIdx === currentIdx) return;
 
       scrollToItem(orderedItemIds[targetIdx]);
     };

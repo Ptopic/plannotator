@@ -7,10 +7,12 @@ The custom keys sit on top of upstream's own navigation; upstream's keys are unc
 | --- | --- | --- |
 | Alt+Down / Alt+Up | Next / previous change block (adjacent added/deleted lines, not a whole hunk), **wrapping** at either end. Single-file and All files views, full-file context included. | `N` / `Shift+N` (same walk, no wrap); `Alt+F5` / `Shift+Alt+F5` (crosses files) |
 | ↑ / ↓ buttons + "N changes" / "Change i of n" | Bar above the diff (single file) and above All files; same as Alt+Up / Alt+Down. | none |
-| Alt+Right / Alt+Left | Open next / previous file in file-tree order (folders first, `getVisualFileOrder`), wrapping; skips viewed files while "hide viewed" is on; respects the file filter. In All files it starts from the visible file. | none (`]` / `[` scroll All files, `J` / `K` move in the tree) |
+| Alt+Right / Alt+Left | Open next / previous file in file-tree order (folders first, `getVisualFileOrder`), **no wrap**: at the last (first) file the key does nothing. Skips viewed files while "hide viewed" is on; respects the file filter. In All files it starts from the visible file. | none (`]` / `[` scroll All files, `J` / `K` move in the tree) |
+| ↓ / ↑ and J / K on a focused Changes-tree row | Next / previous **file** row in the tree's order (files in folded folders and groups too, which open), never stopping on a folder or group row, **no wrap**. From a folder row: ↓ the first file below it, ↑ the last above it. Respects Hide viewed and the tree's search filter. ←/→, Enter, Space, Home, End stay Pierre's (folders still fold); the search box keeps its arrows. | Pierre's row arrows (stopped on every folder) |
 | Alt+F (Option+F) | Alias for `V` (toggle viewed), incl. auto-collapse in All files. Matched by physical `KeyF`, since Option+F types `ƒ`. | `V` |
 
 Text inputs, menus, listboxes, dialogs and edit sessions keep their keys. The file tree ignores modified arrows.
+Every next / previous file key stops at the ends, none wraps: Alt+Right / Alt+Left, the tree's ↓ / ↑ / J / K (row focused or not), `]` / `[` in All files (at the last / first file they no longer re-scroll it), the Inbox's J / K and Alt+Right / Alt+Left. Only the change keys (Alt+Down / Alt+Up) wrap.
 All keys are listed in Settings → Shortcuts (scope `review-custom-navigation`, sections File Navigation / File Actions).
 
 **Windows:** upstream binds Alt+Left / Alt+Right to Go back / Go forward there, so the custom file keys are not bound on Windows (`platformBindings.windows: []`). macOS (Back = Ctrl+-) and Linux (Ctrl+Alt+-) have no clash.
@@ -18,7 +20,9 @@ All keys are listed in Settings → Shortcuts (scope `review-custom-navigation`,
 ## Where it lives
 
 - `packages/ui/shortcuts/code-review/customNavigation.shortcuts.ts`: the shortcut scope (registered in `packages/review-editor/shortcuts.ts` → `reviewSettingsShortcutRegistry`). Kept out of `reviewEditorShortcuts` so the Inbox's review keys don't claim these keys.
-- `packages/review-editor/utils/customNavigation.ts` (+ `.test.ts`): Alt+arrow / Alt+F matching, wrap, tree-order file stepping, change counting.
+- `packages/review-editor/utils/customNavigation.ts` (+ `.test.ts`): Alt+arrow / Alt+F matching, change wrap, tree-order file stepping (no wrap, `stepFileIndex`), change counting.
+- `packages/review-editor/components/ChangesTreeView.tsx`: a window capture-phase keydown listener takes unmodified ↓ / ↑ / j / k when `composedPath()[0]` is a tree row (`[data-type="item"]`) of this tree, before Pierre's row handler, and moves to the next / previous file row (`focusRow`, picked as `{ via: 'focus' }`). Also used by the Inbox's PR files rail (`PullChangesTree`). Tests: `ChangesTreeView.test.tsx` ("file-to-file keys on a focused row").
+- `packages/review-editor/components/AllFilesCodeView.tsx`: `]` / `[` do nothing at the last / first file.
 - `packages/review-editor/components/ChangeNavigation.tsx`: the count + ↑/↓ bar.
 - `packages/review-editor/components/DiffViewer.tsx` and `AllFilesCodeView.tsx`: upstream's `jumpChange` takes a `wrap` flag; Alt+Up/Down and the bar call it. `AllFilesCodeView` shows the bar only with `showChangeNavigation` (set by `dock/panels/ReviewAllFilesDiffPanel.tsx`), so guides/Inbox/VS Code embeds are unchanged. Alt+F handled in its keydown next to `v`.
 - `packages/review-editor/App.tsx`: Alt+Left/Right (`useReviewCustomNavigationShortcuts`, gated by `canHandleExplorerKey`) and Alt+F in the single-file `v` handler.
@@ -31,7 +35,7 @@ The same keys work on a review in the Inbox (`#prs&stack=…&layer=…`), throug
 (the Inbox's copy of the review app's keys, capture phase, `preventDefault`ed so the Inbox's own keys stand down):
 
 - Alt+Down / Alt+Up: upstream's N / Shift+N walk (`reviewWalk.ts` `changeTarget`), wrapping via `edgeChange`.
-- Alt+Right / Alt+Left: next / previous file shell in page order, which is the rail's tree order (`pulls/reviewFiles.ts`), wrapping (`wrapFileStep`). Files hidden from the page are skipped; the Inbox review has no "hide viewed" option.
+- Alt+Right / Alt+Left: next / previous file shell in page order, which is the rail's tree order (`pulls/reviewFiles.ts`), stopping at the last / first file like J / K (`toFile` + `fileStep`, as a chord). Files hidden from the page are skipped; the Inbox review has no "hide viewed" option. File shells are files only, so there are no folders to skip.
 - Alt+F (physical KeyF): clicks the active file's Viewed, like V; only where the review has Viewed ticks.
 - Active only while a review is on screen and has the keys (`reviewKeysLive`: not in Details, a menu, a dialog, under a repository file); never while typing. Unlike the single keys, they still work with Single-key shortcuts off.
 - Listed in the `?` shortcut map's Code review group (Alt+F on V's row).
@@ -42,7 +46,7 @@ The same keys work on a review in the Inbox (`#prs&stack=…&layer=…`), throug
 
     bun install --frozen-lockfile
     bun test packages/review-editor/utils/customNavigation.test.ts packages/review-editor/utils/changeNavigation.test.ts packages/ui/shortcuts.test.ts packages/ui/shortcuts.explorer.test.ts
-    DOM_TESTS=1 bun test --isolate packages/review-editor/components/DiffViewer.changeNavigation.test.tsx packages/review-editor/components/AllFilesCodeView.changeNavigation.test.tsx
+    DOM_TESTS=1 bun test --isolate packages/review-editor/components/DiffViewer.changeNavigation.test.tsx packages/review-editor/components/AllFilesCodeView.changeNavigation.test.tsx packages/review-editor/components/ChangesTreeView.test.tsx packages/inbox/guide/reviewKeys.test.tsx
     bun run typecheck
     bun run build:viewer-pin
     bun run build:review

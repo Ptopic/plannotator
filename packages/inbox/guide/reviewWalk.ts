@@ -218,13 +218,3 @@ export function edgeChange(
   }
   return null;
 }
-
-/**
- * Fork: the file Alt+→ / Alt+← open among `count` files from `origin` (stepOrigin; -1 above the first), wrapping at
- * either end. Null with no files.
- */
-export function wrapFileStep(direction: 'next' | 'prev', origin: number, count: number): number | null {
-  if (count === 0) return null;
-  if (direction === 'next') return origin + 1 >= count ? 0 : origin + 1;
-  return origin <= 0 ? count - 1 : origin - 1;
-}

@@ -2,7 +2,7 @@
  * Petar's fork (CUSTOM-NAVIGATION.md): helpers for the Alt/Option review keys
  * in `@plannotator/ui/shortcuts/code-review/customNavigation.shortcuts.ts`.
  * Upstream's change walk (`changeNavigation.ts`, N / Shift+N) does the
- * scrolling; these only add the Alt keys, wrapping and file stepping.
+ * scrolling; these only add the Alt keys, change wrapping and file stepping.
  */
 import { isTypingOrigin } from './changeNavigation';
 
@@ -46,9 +46,9 @@ export function wrapChangeIndex(count: number, direction: 'next' | 'prev'): numb
 
 /**
  * The file index Alt+← / Alt+→ opens: the next (or previous) entry of `order`
- * (file-tree order) after `current`, wrapping, skipping indexes `skip` rejects.
- * `current` outside `order` starts from the matching end. Null when no file
- * qualifies.
+ * (file-tree order) after `current`, skipping indexes `skip` rejects. No wrap:
+ * null past the last (or before the first) file that qualifies, so the key does
+ * nothing there. `current` outside `order` starts from the matching end.
  */
 export function stepFileIndex(
   order: readonly number[],
@@ -56,11 +56,9 @@ export function stepFileIndex(
   direction: 1 | -1,
   skip: (index: number) => boolean = () => false,
 ): number | null {
-  if (order.length === 0) return null;
   let position = order.indexOf(current);
   if (position < 0) position = direction === 1 ? -1 : order.length;
-  for (let step = 0; step < order.length; step++) {
-    position = (position + direction + order.length) % order.length;
+  for (position += direction; position >= 0 && position < order.length; position += direction) {
     const index = order[position]!;
     if (!skip(index)) return index;
   }

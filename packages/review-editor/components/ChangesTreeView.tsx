@@ -161,12 +161,13 @@ export const ChangesTreeView: React.FC<ChangesTreeViewProps> = (props) => {
   const live = useRef({ props, layout });
   live.current = { props, layout };
   const justPicked = useRef<string | null>(null);
-  const pick = (entry: { file: DiffFile; index: number }) => {
+  const pick = (entry: { file: DiffFile; index: number }, how?: ChangesTreePick) => {
     justPicked.current = entry.file.path;
     setTimeout(() => {
       if (justPicked.current === entry.file.path) justPicked.current = null;
     }, 0);
-    live.current.props.onSelectFile(entry.index);
+    if (how) live.current.props.onSelectFile(entry.index, how);
+    else live.current.props.onSelectFile(entry.index);
   };
 
   const renderParts = useCallback((context: FileTreeRowDecorationContext): FileTreeRowParts | null => rowParts(context), []);
@@ -358,6 +359,38 @@ export const ChangesTreeView: React.FC<ChangesTreeViewProps> = (props) => {
     };
     land(4);
   }, [model]);
+
+  // Fork (CUSTOM-NAVIGATION.md): on a focused row, ↓ / ↑ and j / k step through file rows only, in the tree's order
+  // (files in folded folders and groups too, as the page's J / K), and stop at the last / first file. Pierre's own
+  // row keys would stop on every folder. Taken in the capture phase, before Pierre's row handler; ← → Enter Space
+  // Home End stay Pierre's, and the search box keeps its arrows (useTreeSearchKeys).
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const forward = event.key === 'ArrowDown' || event.key === 'j';
+      if (!forward && event.key !== 'ArrowUp' && event.key !== 'k') return;
+      const host = model.getFileTreeContainer();
+      const path = event.composedPath?.() ?? [];
+      const row = path[0] as HTMLElement | undefined;
+      if (!host || !path.includes(host) || row?.dataset?.type !== 'item') return;
+      event.preventDefault();
+      event.stopPropagation();
+      const { props: p, layout: l } = live.current;
+      const at = l.paths.indexOf(row.dataset.itemPath ?? '');
+      const shown = searchShown(model);
+      const isFile = (treePath: string) => l.entries.get(treePath)?.kind === 'file' && (!shown || shown.has(treePath));
+      let target: string | undefined;
+      for (let i = forward ? at + 1 : at - 1; i >= 0 && i < l.paths.length && !target; i += forward ? 1 : -1) {
+        if (isFile(l.paths[i]!)) target = l.paths[i];
+      }
+      const entry = target ? l.entries.get(target) : undefined;
+      if (!target || entry?.kind !== 'file') return;
+      if (entry.file.path !== p.activePath) pick(entry, { via: 'focus' });
+      focusRow(target);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [model, focusRow]);
 
   // A folder marked viewed with Hide viewed on loses its row: focus moves to the next row still shown, else the one before.
   const keepFocus = useRef<{ row: string; rows: string[] } | null>(null);

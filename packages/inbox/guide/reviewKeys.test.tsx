@@ -409,14 +409,20 @@ describe.skipIf(!hasDom)('the review’s keys in the Inbox', () => {
     expect(inbox).toEqual([]);
   });
 
-  test('Alt+→ / Alt+← open the next / previous file in the rail’s order, wrapping', async () => {
+  test('Alt+→ / Alt+← open the next / previous file in the rail’s order and stop at either end', async () => {
     await mount();
     expect(press('ArrowRight', { altKey: true }).defaultPrevented).toBe(true);
     press('ArrowRight', { altKey: true });
-    press('ArrowRight', { altKey: true });
-    expect(reached).toEqual(['src/b.ts', 'src/c.ts', 'src/a.ts']);
+    expect(reached).toEqual(['src/b.ts', 'src/c.ts']);
+    // At the last file there is no next one: the key is taken and the page stays.
+    expect(press('ArrowRight', { altKey: true }).defaultPrevented).toBe(true);
+    expect(reached).toEqual(['src/b.ts', 'src/c.ts']);
     press('ArrowLeft', { altKey: true });
-    expect(reached.slice(3)).toEqual(['src/c.ts']);
+    press('ArrowLeft', { altKey: true });
+    expect(reached.slice(2)).toEqual(['src/b.ts', 'src/a.ts']);
+    // At the first file there is no previous one.
+    expect(press('ArrowLeft', { altKey: true }).defaultPrevented).toBe(true);
+    expect(reached.slice(2)).toEqual(['src/b.ts', 'src/a.ts']);
     expect(inbox).toEqual([]);
   });
 

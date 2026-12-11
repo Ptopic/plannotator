@@ -442,4 +442,78 @@ describe.skipIf(!hasDom)('The Changes tree outside the review app', () => {
     await settle();
     expect(picks.slice(1)).toEqual([[0]]);
   });
+
+  // Fork (CUSTOM-NAVIGATION.md): a focused row's ↓ / ↑ and j / k go file to file, never onto a folder, and stop at the ends.
+  describe('file-to-file keys on a focused row', () => {
+    const nested = [file('src/a/b/x.ts'), file('src/a/y.ts'), file('z.ts')];
+    function Live({ start, picks }: { start: number; picks: unknown[][] }) {
+      const [active, setActive] = React.useState(start);
+      return plain(nested, {
+        activePath: nested[active]!.path,
+        onSelectFile: (...args: unknown[]) => {
+          picks.push(args);
+          setActive(args[0] as number);
+        },
+      });
+    }
+    const focusedRow = (el: HTMLElement) => shadow(el).activeElement as HTMLElement | null;
+    const pathOf = (el: HTMLElement, name: string) => rows(el).find((p) => p?.endsWith(name))!;
+    const press = async (el: HTMLElement, value: string) => {
+      let event!: KeyboardEvent;
+      await act(async () => { event = key(focusedRow(el)!, value); });
+      await settle();
+      return event;
+    };
+
+    test('↓ and j go to the next file past the folders between, and do nothing at the last file', async () => {
+      const picks: unknown[][] = [];
+      const el = await mount(<Live start={0} picks={picks} />);
+      expect(rows(el).filter((p) => p?.endsWith('/')).length).toBeGreaterThan(0);
+      await act(async () => row(el, pathOf(el, 'x.ts')).focus());
+      await press(el, 'ArrowDown');
+      expect(picks).toEqual([[1, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'y.ts'));
+      // y.ts is the last row of its folder: the next row Pierre would visit is z.ts's; no folder row ever takes focus.
+      await press(el, 'j');
+      expect(picks.slice(1)).toEqual([[2, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'z.ts'));
+      const atEnd = await press(el, 'ArrowDown');
+      expect(atEnd.defaultPrevented).toBe(true);
+      await press(el, 'j');
+      expect(picks).toHaveLength(2);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'z.ts'));
+    });
+
+    test('↑ and k go to the previous file, skipping folder rows, and do nothing at the first file', async () => {
+      const picks: unknown[][] = [];
+      const el = await mount(<Live start={2} picks={picks} />);
+      await act(async () => row(el, pathOf(el, 'z.ts')).focus());
+      await press(el, 'ArrowUp');
+      expect(picks).toEqual([[1, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'y.ts'));
+      // Pierre's ↑ from y.ts would land on the b/ folder row; the key goes on to x.ts.
+      await press(el, 'k');
+      expect(picks.slice(1)).toEqual([[0, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'x.ts'));
+      const atStart = await press(el, 'ArrowUp');
+      expect(atStart.defaultPrevented).toBe(true);
+      await press(el, 'k');
+      expect(picks).toHaveLength(2);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'x.ts'));
+    });
+
+    test('from a folder row, ↓ opens the first file below it and ↑ the last file above it', async () => {
+      const picks: unknown[][] = [];
+      const el = await mount(<Live start={2} picks={picks} />);
+      const folder = rows(el).find((p) => p?.endsWith('b/'))!;
+      await act(async () => row(el, folder).focus());
+      await press(el, 'ArrowUp');
+      // Nothing above the b/ folder is a file.
+      expect(picks).toEqual([]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(folder);
+      await press(el, 'ArrowDown');
+      expect(picks).toEqual([[0, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'x.ts'));
+    });
+  });
 });

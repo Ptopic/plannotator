@@ -5793,9 +5793,9 @@ const ReviewApp: React.FC = () => {
   ]);
 
   // Fork (CUSTOM-NAVIGATION.md): Alt+← / Alt+→ open the previous / next file in
-  // file-tree order (folders first, as the navigator draws it), wrapping, and
-  // skipping viewed files while they are hidden. In All files the step starts
-  // from the file in view.
+  // file-tree order (folders first, as the navigator draws it), skipping viewed
+  // files while they are hidden. No wrap: at the last (first) file the key does
+  // nothing. In All files the step starts from the file in view.
   const customFileOrder = useMemo(() => getVisualFileOrder(buildFileTree(files, visiblePaths)), [files, visiblePaths]);
   const canStepFile = useCallback((event: KeyboardEvent): boolean => {
     if (customFileOrder.length === 0 || !canHandleExplorerKey(event)) return false;

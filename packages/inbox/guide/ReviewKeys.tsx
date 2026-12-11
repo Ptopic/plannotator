@@ -50,7 +50,6 @@ import {
   stepOrigin,
   viewedToggle,
   viewOf,
-  wrapFileStep,
   type ChangeSpot,
   type FileStep,
 } from './reviewWalk';
@@ -320,32 +319,20 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
   });
   const inert = take(() => {});
 
-  const toFile = (step: FileStep) =>
+  /** Fork (CUSTOM-NAVIGATION.md): `chord` for Alt+→ / Alt+←, which open the next / previous file the same way, without wrapping. */
+  const toFile = (step: FileStep, { chord = false } = {}) =>
     take((root) => {
       seek.current++;
       seeking.current = false;
       const { shells, view, scroller } = layoutOf(root);
       const origin = stepOrigin(spans(shells), view, scroller.scrollTop <= 1);
       const target = fileStep(step, origin, shells.length);
-      // J in the last file, K in the first: there is no other file that way, so the page stays where it is.
+      // J (Alt+→) in the last file, K (Alt+←) in the first: there is no other file that way, so the page stays where it is.
       if (target === null || ((step === 'next' || step === 'prev') && target === origin)) return;
       reach(shells[target]!);
       // As the review app's file keys do (FileTree): the keyboard lands on the file's header.
       focusFileHeaderWhenLost(pathOf(shells[target]!));
-    });
-
-  /** Fork: Alt+→ / Alt+← open the next / previous file in the rail's (tree) order, wrapping at either end. */
-  const toFileWrapping = (direction: 'next' | 'prev') =>
-    take((root) => {
-      seek.current++;
-      seeking.current = false;
-      const { shells, view, scroller } = layoutOf(root);
-      const origin = stepOrigin(spans(shells), view, scroller.scrollTop <= 1);
-      const target = wrapFileStep(direction, origin, shells.length);
-      if (target === null) return;
-      reach(shells[target]!);
-      focusFileHeaderWhenLost(pathOf(shells[target]!));
-    }, { chord: true });
+    }, { chord });
 
   /** The file X and V act on: the top-most on screen, as the review app's active file. */
   const onActive = (act: (shell: HTMLElement) => void, { chord = false } = {}) =>
@@ -438,8 +425,8 @@ export function ReviewKeys({ diff, viewed }: ReviewKeysProps) {
     handlers: {
       nextChange: toChange('next', true),
       previousChange: toChange('prev', true),
-      nextFile: toFileWrapping('next'),
-      previousFile: toFileWrapping('prev'),
+      nextFile: toFile('next', { chord: true }),
+      previousFile: toFile('prev', { chord: true }),
     },
   });
   const viewedChord = useRef<ShortcutHandlerConfig | null>(null);

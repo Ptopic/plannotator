@@ -39,14 +39,20 @@ describe('custom navigation', () => {
     expect(isViewedAliasKey(key({ altKey: true, metaKey: true, key: 'f', code: 'KeyF' }))).toBe(false);
   });
 
-  test('steps files in tree order, wrapping and skipping', () => {
+  test('steps files in tree order, skipping, without wrapping', () => {
     const order = [2, 0, 1];
     expect(stepFileIndex(order, 2, 1)).toBe(0);
-    expect(stepFileIndex(order, 1, 1)).toBe(2);
-    expect(stepFileIndex(order, 2, -1)).toBe(1);
-    expect(stepFileIndex(order, 0, 1, (index) => index === 1)).toBe(2);
+    expect(stepFileIndex(order, 0, -1)).toBe(2);
+    // At either end there is nowhere to go: the key does nothing.
+    expect(stepFileIndex(order, 1, 1)).toBeNull();
+    expect(stepFileIndex(order, 2, -1)).toBeNull();
+    expect(stepFileIndex(order, 2, 1, (index) => index === 0)).toBe(1);
     // The current file itself may be skipped (just marked viewed): position is kept.
     expect(stepFileIndex(order, 0, 1, (index) => index === 0)).toBe(1);
+    // Every file after the current one is skipped: nothing, rather than wrapping to an earlier one.
+    expect(stepFileIndex(order, 2, 1, (index) => index !== 2)).toBeNull();
+    expect(stepFileIndex(order, 1, -1, (index) => index !== 1)).toBeNull();
+    // A current file outside the order starts from the matching end.
     expect(stepFileIndex(order, 9, 1)).toBe(2);
     expect(stepFileIndex(order, 9, -1)).toBe(1);
     expect(stepFileIndex(order, 0, 1, () => true)).toBeNull();
