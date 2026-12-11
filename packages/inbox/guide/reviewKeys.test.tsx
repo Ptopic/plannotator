@@ -19,7 +19,7 @@
  * tests/dom-test-list.txt.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { listRegistryShortcuts, resolveShortcutBindings, useShortcutScope } from '@plannotator/ui/shortcuts';
 import { bareKeyAllowed, inboxAppShortcuts, inboxThreadShortcuts } from '../shortcuts';
@@ -31,6 +31,7 @@ const hasDom = typeof document !== 'undefined';
 const { reviewSettingsShortcutRegistry } = (hasDom ? await import('@plannotator/review-editor/shortcuts') : {}) as typeof import('@plannotator/review-editor/shortcuts');
 const { REVIEW_KEY_ACTIONS, ReviewKeys, endsSequence } = (hasDom ? await import('./ReviewKeys') : {}) as typeof import('./ReviewKeys');
 const { activeFile, changeTarget, fileStep, reopenTarget, stepOrigin } = (hasDom ? await import('./reviewWalk') : {}) as typeof import('./reviewWalk');
+const { PullChangesTree } = (hasDom ? await import('./PullChangesTree') : {}) as typeof import('./PullChangesTree');
 const { ShortcutMap } = (hasDom ? await import('../components/ShortcutMap') : {}) as typeof import('../components/ShortcutMap');
 const { InboxToast, toastSpeech } = (hasDom ? await import('../components/Toast') : {}) as typeof import('../components/Toast');
 const VIEW = 400;
@@ -93,9 +94,9 @@ describe.skipIf(!hasDom)('the review’s keys in the Inbox', () => {
   };
 
   /** The files folded (the card's state, on its shell): c unless a test says otherwise. */
-  type ReviewOptions = { viewed?: boolean; details?: boolean; diff?: string; folded?: ReadonlySet<string> };
+  type ReviewOptions = { viewed?: boolean; details?: boolean; diff?: string; folded?: ReadonlySet<string>; rail?: boolean };
   const C_FOLDED: ReadonlySet<string> = new Set(['src/c.ts']);
-  const Review = ({ keys = true, viewed = true, details = false, diff = DIFF, folded = C_FOLDED }: ReviewOptions & { keys?: boolean }) => (
+  const Review = ({ keys = true, viewed = true, details = false, diff = DIFF, folded = C_FOLDED, onFileInView }: ReviewOptions & { keys?: boolean; onFileInView?: (path: string) => void }) => (
     <section data-pull-review="">
       <div data-scroller="" style={{ overflowY: 'auto' }}>
         {FILES.map((file) => (
@@ -122,15 +123,37 @@ describe.skipIf(!hasDom)('the review’s keys in the Inbox', () => {
           <button type="button" data-in-details="">Reviewers</button>
         </aside>
       )}
-      {keys && <ReviewKeys diff={diff} viewed={viewed} />}
+      {keys && <ReviewKeys diff={diff} viewed={viewed} onFileInView={onFileInView} />}
     </section>
   );
+
+  // Fork (CUSTOM-NAVIGATION.md): the PR page's rail beside the review, marking the file being read as PullReview does.
+  let picked: string[] = [];
+  const RAIL_FILES = FILES.map(({ path }) => ({ path, patch: '', additions: 2, deletions: 0, status: 'modified' as const }));
+  function WithRail(options: ReviewOptions) {
+    const [inView, setInView] = useState<string | null>(null);
+    return (
+      <>
+        <Review {...options} onFileInView={setInView} />
+        <PullChangesTree files={RAIL_FILES} viewed={new Set()} showViewed={false} comments={[]} activePath={inView} head={null} onSelect={(path) => void picked.push(path)} />
+      </>
+    );
+  }
+  const marked = () =>
+    [...(host.querySelector('[data-changes-tree]')?.shadowRoot?.querySelectorAll<HTMLElement>('[data-type="item"]') ?? [])]
+      .filter((row) => (row.dataset.itemTone ?? '').split(' ').includes('active'))
+      .map((row) => row.dataset.itemPath?.split(/[/\u2215]/).pop());
+  const scrollTo = async (top: number) => {
+    scrollTop = top;
+    await act(async () => scroller.dispatchEvent(new Event('scroll')));
+    await frames();
+  };
 
   const mount = async (keys = true, options: ReviewOptions = {}) => {
     await act(async () => root.render(
       <>
         <InboxKeys />
-        <Review keys={keys} {...options} />
+        {options.rail ? <WithRail {...options} /> : <Review keys={keys} {...options} />}
       </>,
     ));
     scroller = host.querySelector<HTMLElement>('[data-scroller]')!;
@@ -175,6 +198,7 @@ describe.skipIf(!hasDom)('the review’s keys in the Inbox', () => {
 
   beforeEach(() => {
     onScroll = () => {};
+    picked = [];
     // The review's scroller, whichever review is drawn (a test that draws one without `mount` too).
     atPoint = () => host.querySelector('[data-scroller]');
     (document as { elementFromPoint: unknown }).elementFromPoint = () => atPoint();
@@ -409,15 +433,54 @@ describe.skipIf(!hasDom)('the review’s keys in the Inbox', () => {
     expect(inbox).toEqual([]);
   });
 
-  test('Alt+→ / Alt+← open the next / previous file in the rail’s order, wrapping', async () => {
+  test('Alt+→ / Alt+← open the next / previous file in the rail’s order and stop at either end', async () => {
     await mount();
     expect(press('ArrowRight', { altKey: true }).defaultPrevented).toBe(true);
     press('ArrowRight', { altKey: true });
-    press('ArrowRight', { altKey: true });
-    expect(reached).toEqual(['src/b.ts', 'src/c.ts', 'src/a.ts']);
+    expect(reached).toEqual(['src/b.ts', 'src/c.ts']);
+    // At the last file there is no next one: the key is taken and the page stays.
+    expect(press('ArrowRight', { altKey: true }).defaultPrevented).toBe(true);
+    expect(reached).toEqual(['src/b.ts', 'src/c.ts']);
     press('ArrowLeft', { altKey: true });
-    expect(reached.slice(3)).toEqual(['src/c.ts']);
+    press('ArrowLeft', { altKey: true });
+    expect(reached.slice(2)).toEqual(['src/b.ts', 'src/a.ts']);
+    // At the first file there is no previous one.
+    expect(press('ArrowLeft', { altKey: true }).defaultPrevented).toBe(true);
+    expect(reached.slice(2)).toEqual(['src/b.ts', 'src/a.ts']);
     expect(inbox).toEqual([]);
+  });
+
+  test('the rail’s tree marks the file being read as the page scrolls, without opening anything', async () => {
+    await mount(true, { rail: true });
+    await scrollTo(0);
+    expect(marked()).toEqual(['a.ts']);
+    await scrollTo(600);
+    expect(marked()).toEqual(['b.ts']);
+    await scrollTo(1000);
+    expect(marked()).toEqual(['c.ts']);
+    await scrollTo(0);
+    expect(marked()).toEqual(['a.ts']);
+    // Marking is not picking: the tree never sends the page anywhere.
+    expect(picked).toEqual([]);
+  });
+
+  test('the rail’s tree mark follows Alt+→ / Alt+← and J / K', async () => {
+    await mount(true, { rail: true });
+    await scrollTo(0);
+    expect(marked()).toEqual(['a.ts']);
+    await act(async () => void press('ArrowRight', { altKey: true }));
+    await frames();
+    expect(marked()).toEqual(['b.ts']);
+    await act(async () => void press('j'));
+    await frames();
+    expect(marked()).toEqual(['c.ts']);
+    await act(async () => void press('ArrowLeft', { altKey: true }));
+    await frames();
+    expect(marked()).toEqual(['b.ts']);
+    await act(async () => void press('k'));
+    await frames();
+    expect(marked()).toEqual(['a.ts']);
+    expect(picked).toEqual([]);
   });
 
   test('Alt+F (Option+F types ƒ) ticks Viewed by the physical F key, once while held; not without Viewed ticks', async () => {

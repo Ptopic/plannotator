@@ -257,6 +257,8 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent, onPosted,
   const fileOpenIn = useCallback((path: string) => <OpenInFile scope={{ thread: thread.thread_id, message: message.id, from: 'root' }} path={path} />, [thread.thread_id, message.id]);
   const [mode, setMode] = useState<RailMode>('walkthrough');
   const [reveal, setReveal] = useState<{ path: string; token: number } | null>(null);
+  // Fork (CUSTOM-NAVIGATION.md): the file being read, which the rail's tree marks (ReviewKeys `onFileInView`).
+  const [inView, setInView] = useState<string | null>(null);
   // A jump to a chapter unfolds it (GuideView), also a chapter with no file to reveal.
   const [chapterJump, setChapterJump] = useState<{ index: number; token: number } | null>(null);
   const [current, setCurrent] = useState<number | null>(null);
@@ -531,7 +533,7 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent, onPosted,
   const viewedProp = useMemo(() => (readOnly || !viewedTicks ? undefined : { files: viewedSet, onToggle: toggleViewed }), [readOnly, viewedTicks, viewedSet, toggleViewed]);
   const railViewed = viewedProp ? viewedSet : NO_VIEWED;
   const filesHead = tree ? <RailFilesHead files={tree.files} viewed={railViewed} /> : null;
-  const treeActive = reveal?.path ?? null;
+  const treeActive = inView ?? reveal?.path ?? null;
   // The top bar's menu lists what the review draws, in the order it draws it (code, then tests, then generated).
   const jumpChapters = chapters.map((chapter, index) => ({ title: chapter.title, reviewed: !walkthrough && (reviewed[index] ?? snapshot?.guide.reviewed[index] ?? false) }));
   const jumpFiles = groupByFileKind(files, (file) => file.path)
@@ -971,7 +973,7 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent, onPosted,
             // The reader is a chunk loaded on first use: one that cannot arrive says so here (ReaderPart).
             <div ref={contentRef}>
             <ReaderPart diff={snapshot.review.rawPatch} images={images}>
-              <ReviewKeysHere diff={snapshot.review.rawPatch} viewed={!!viewedProp} />
+              <ReviewKeysHere diff={snapshot.review.rawPatch} viewed={!!viewedProp} onFileInView={setInView} revealed={reveal} />
               <OpenInCodeSpans scope={{ thread: thread.thread_id, message: message.id }} on={codeReview}>
               <ContextNotesProvider api={noteRows.api}>
               <GuideReader

@@ -138,7 +138,7 @@ import { useHistoryShortcuts } from '@plannotator/ui/shortcuts';
 import { useReviewEditorDoubleTap } from './shortcuts';
 import { useReviewCustomNavigationShortcuts, useReviewExplorerShortcuts } from '@plannotator/ui/shortcuts';
 import { isOverlayOrigin, isViewedAliasKey, stepFileIndex } from './utils/customNavigation';
-import { buildFileTree, getVisualFileOrder } from './utils/buildFileTree';
+import { changesTreeFileOrder } from './utils/changesTreeOrder';
 import { isVSCodePanel } from '@plannotator/ui/utils/vscodePanel';
 import { createTokenTargetTracker, type TokenTargetHandler } from './utils/tokenTarget';
 import {
@@ -5793,10 +5793,16 @@ const ReviewApp: React.FC = () => {
   ]);
 
   // Fork (CUSTOM-NAVIGATION.md): Alt+← / Alt+→ open the previous / next file in
-  // file-tree order (folders first, as the navigator draws it), wrapping, and
-  // skipping viewed files while they are hidden. In All files the step starts
-  // from the file in view.
-  const customFileOrder = useMemo(() => getVisualFileOrder(buildFileTree(files, visiblePaths)), [files, visiblePaths]);
+  // the order the Changes tree draws them (its kind or git-status groups, then
+  // folders first), skipping viewed files while they are hidden. No wrap: at the
+  // last (first) file the key does nothing. In All files the step starts from
+  // the file in view. A focused tree row takes the key itself (ChangesTreeView).
+  const changesTreeGroupBy = effectivePanelView === 'sections' ? 'status' : groupByKind ? 'kind' : 'none';
+  const customSinceBase = activeDiffBase === 'since-base' ? sections : null;
+  const customFileOrder = useMemo(
+    () => changesTreeFileOrder(files, { groupBy: changesTreeGroupBy, sinceBaseSections: customSinceBase, stagedFiles, generatedFiles, visiblePaths }),
+    [files, changesTreeGroupBy, customSinceBase, stagedFiles, generatedFiles, visiblePaths],
+  );
   const canStepFile = useCallback((event: KeyboardEvent): boolean => {
     if (customFileOrder.length === 0 || !canHandleExplorerKey(event)) return false;
     return !isOverlayOrigin(event);
@@ -6627,7 +6633,7 @@ const ReviewApp: React.FC = () => {
                 activeRepoPath={activeRepoPath}
                 groupByKind={groupByKind}
                 onToggleGroupByKind={toggleGroupByKind}
-                groupBy={effectivePanelView === 'sections' ? 'status' : groupByKind ? 'kind' : 'none'}
+                groupBy={changesTreeGroupBy}
                 onSelectGroupBy={handleSelectGroupBy}
                 statusGroupingAvailable={sectionsCapable}
                 generatedFiles={generatedFiles}

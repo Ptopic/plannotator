@@ -7,7 +7,7 @@ import { createShortcutScopeHook } from '../runtime';
  * (which read `reviewEditorShortcuts`) do not claim them.
  *
  * - Alt+↑ / Alt+↓ step through change blocks like upstream's N / Shift+N, but wrap.
- * - Alt+← / Alt+→ open the previous / next file in file-tree order, wrapping.
+ * - Alt+← / Alt+→ open the previous / next file in file-tree order; no wrap.
  *   On Windows upstream's Go back / Go forward own Alt+← / Alt+→, so these are
  *   not bound there.
  * - Alt+F (Option+F, matched by the physical F key) is an alias for V.
@@ -37,7 +37,7 @@ export const reviewCustomNavigationShortcuts = defineShortcutScope({
       bindings: ['Alt+ArrowRight'],
       platformBindings: { windows: [] },
       section: 'File Navigation',
-      hint: 'File-tree order, wrapping; skips viewed files while they are hidden. In All files it starts from the visible file.',
+      hint: 'File-tree order, files only; stops at the last file (no wrap). Skips viewed files while they are hidden. In All files it starts from the visible file.',
       preventDefault: true,
       displayOrder: 90,
     },
@@ -46,6 +46,7 @@ export const reviewCustomNavigationShortcuts = defineShortcutScope({
       bindings: ['Alt+ArrowLeft'],
       platformBindings: { windows: [] },
       section: 'File Navigation',
+      hint: 'File-tree order, files only; stops at the first file (no wrap).',
       preventDefault: true,
       displayOrder: 100,
     },

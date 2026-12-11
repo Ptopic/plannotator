@@ -11,6 +11,7 @@ import type { DiffFile } from '../types';
 import type { SinceBaseSections } from '@plannotator/shared/types';
 import { key, searchInput, typeInSearch } from './treeKeys.testing';
 import { expectFocusNotOn, expectFocusOn } from '../../../tests/helpers/focus';
+import { treeLook } from './treeLook';
 
 const hasDom = typeof document !== 'undefined';
 let host: HTMLDivElement | null = null;
@@ -441,5 +442,171 @@ describe.skipIf(!hasDom)('The Changes tree outside the review app', () => {
     await act(async () => row(el, 'a.ts').click());
     await settle();
     expect(picks.slice(1)).toEqual([[0]]);
+  });
+
+  // Fork (CUSTOM-NAVIGATION.md): a focused row's ↓ / ↑ and j / k go file to file, never onto a folder, and stop at the ends.
+  describe('file-to-file keys on a focused row', () => {
+    const nested = [file('src/a/b/x.ts'), file('src/a/y.ts'), file('z.ts')];
+    function Live({ start, picks }: { start: number; picks: unknown[][] }) {
+      const [active, setActive] = React.useState(start);
+      return plain(nested, {
+        activePath: nested[active]!.path,
+        onSelectFile: (...args: unknown[]) => {
+          picks.push(args);
+          setActive(args[0] as number);
+        },
+      });
+    }
+    const focusedRow = (el: HTMLElement) => shadow(el).activeElement as HTMLElement | null;
+    const pathOf = (el: HTMLElement, name: string) => rows(el).find((p) => p?.endsWith(name))!;
+    const press = async (el: HTMLElement, value: string) => {
+      let event!: KeyboardEvent;
+      await act(async () => { event = key(focusedRow(el)!, value); });
+      await settle();
+      return event;
+    };
+
+    test('↓ and j go to the next file past the folders between, and do nothing at the last file', async () => {
+      const picks: unknown[][] = [];
+      const el = await mount(<Live start={0} picks={picks} />);
+      expect(rows(el).filter((p) => p?.endsWith('/')).length).toBeGreaterThan(0);
+      await act(async () => row(el, pathOf(el, 'x.ts')).focus());
+      await press(el, 'ArrowDown');
+      expect(picks).toEqual([[1, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'y.ts'));
+      // y.ts is the last row of its folder: the next row Pierre would visit is z.ts's; no folder row ever takes focus.
+      await press(el, 'j');
+      expect(picks.slice(1)).toEqual([[2, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'z.ts'));
+      const atEnd = await press(el, 'ArrowDown');
+      expect(atEnd.defaultPrevented).toBe(true);
+      await press(el, 'j');
+      expect(picks).toHaveLength(2);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'z.ts'));
+    });
+
+    test('↑ and k go to the previous file, skipping folder rows, and do nothing at the first file', async () => {
+      const picks: unknown[][] = [];
+      const el = await mount(<Live start={2} picks={picks} />);
+      await act(async () => row(el, pathOf(el, 'z.ts')).focus());
+      await press(el, 'ArrowUp');
+      expect(picks).toEqual([[1, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'y.ts'));
+      // Pierre's ↑ from y.ts would land on the b/ folder row; the key goes on to x.ts.
+      await press(el, 'k');
+      expect(picks.slice(1)).toEqual([[0, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'x.ts'));
+      const atStart = await press(el, 'ArrowUp');
+      expect(atStart.defaultPrevented).toBe(true);
+      await press(el, 'k');
+      expect(picks).toHaveLength(2);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'x.ts'));
+    });
+
+    test('from a folder row, ↓ opens the first file below it and ↑ the last file above it', async () => {
+      const picks: unknown[][] = [];
+      const el = await mount(<Live start={2} picks={picks} />);
+      const folder = rows(el).find((p) => p?.endsWith('b/'))!;
+      await act(async () => row(el, folder).focus());
+      await press(el, 'ArrowUp');
+      // Nothing above the b/ folder is a file.
+      expect(picks).toEqual([]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(folder);
+      await press(el, 'ArrowDown');
+      expect(picks).toEqual([[0, { via: 'focus' }]]);
+      expect(focusedRow(el)?.dataset.itemPath).toBe(pathOf(el, 'x.ts'));
+    });
+  });
+
+  // Fork (CUSTOM-NAVIGATION.md): the file shown in the main view carries a mark of its own (`active` tone); a folded
+  // folder or group that holds it carries a lighter one (`holds-active`).
+  describe('the active file mark', () => {
+    const nested = [file('src/a/b/x.ts'), file('src/a/y.ts'), file('z.ts')];
+    const tones = (el: HTMLElement, tone: string) =>
+      rowEls(el).filter((r) => (r.dataset.itemTone ?? '').split(' ').includes(tone)).map((r) => r.dataset.itemPath);
+    const pathOf = (el: HTMLElement, name: string) => rows(el).find((p) => p?.endsWith(name))!;
+    function Live({ start, picks = [] }: { start: number; picks?: unknown[][] }) {
+      const [active, setActive] = React.useState(start);
+      return plain(nested, {
+        activePath: nested[active]!.path,
+        onSelectFile: (...args: unknown[]) => {
+          picks.push(args);
+          setActive(args[0] as number);
+        },
+      });
+    }
+    const folderOf = (el: HTMLElement) => rows(el).find((p) => p?.endsWith('b/'))!;
+
+    test('only the open file is marked, and the mark follows a click and ↓ / j', async () => {
+      const el = await mount(<Live start={0} />);
+      expect(tones(el, 'active')).toEqual([pathOf(el, 'x.ts')]);
+      expect(tones(el, 'holds-active')).toEqual([]);
+      await act(async () => row(el, pathOf(el, 'z.ts')).click());
+      await settle();
+      expect(tones(el, 'active')).toEqual([pathOf(el, 'z.ts')]);
+      await act(async () => row(el, pathOf(el, 'x.ts')).click());
+      await settle();
+      await act(async () => row(el, pathOf(el, 'x.ts')).focus());
+      await act(async () => key(row(el, pathOf(el, 'x.ts')), 'ArrowDown'));
+      await settle();
+      expect(tones(el, 'active')).toEqual([pathOf(el, 'y.ts')]);
+      await act(async () => key(row(el, pathOf(el, 'y.ts')), 'j'));
+      await settle();
+      expect(tones(el, 'active')).toEqual([pathOf(el, 'z.ts')]);
+    });
+
+    test('folding the open file’s folder moves a lighter mark onto it and leaves it folded', async () => {
+      const picks: unknown[][] = [];
+      const el = await mount(<Live start={0} picks={picks} />);
+      await act(async () => row(el, folderOf(el)).click());
+      await settle();
+      await settle();
+      expect(row(el, folderOf(el)).getAttribute('aria-expanded')).toBe('false');
+      expect(tones(el, 'active')).toEqual([]);
+      expect(tones(el, 'holds-active')).toEqual([folderOf(el)]);
+      expect(picks).toEqual([]);
+      // Unfolded again, the file has its mark back and the folder loses it.
+      await act(async () => row(el, folderOf(el)).click());
+      await settle();
+      expect(tones(el, 'active')).toEqual([pathOf(el, 'x.ts')]);
+      expect(tones(el, 'holds-active')).toEqual([]);
+    });
+
+    test('opening a file inside a folded folder unfolds it and marks the file', async () => {
+      const tree = (active: string) => plain(nested, { activePath: active });
+      const el = await mount(tree('z.ts'));
+      await act(async () => row(el, folderOf(el)).click());
+      await settle();
+      expect(row(el, folderOf(el)).getAttribute('aria-expanded')).toBe('false');
+      expect(tones(el, 'holds-active')).toEqual([]);
+      await rerender(tree('src/a/b/x.ts'));
+      await settle();
+      expect(row(el, folderOf(el)).getAttribute('aria-expanded')).toBe('true');
+      expect(tones(el, 'active')).toEqual([pathOf(el, 'x.ts')]);
+      expect(tones(el, 'holds-active')).toEqual([]);
+    });
+
+    test('a folded group holding the open file carries the lighter mark', async () => {
+      const files = [file('bun.lock', 5, 1), file('src/retry.ts')];
+      const el = await mount(
+        <FileTree files={files} activeFileIndex={0} onSelectFile={() => {}} annotations={[]} viewedFiles={new Set()} stagedFiles={new Set()} groupByKind />,
+      );
+      expect(row(el, 'Generated/').getAttribute('aria-expanded')).toBe('false');
+      expect(tones(el, 'holds-active')).toEqual(['Generated/']);
+      expect(tones(el, 'heading')).toContain('Generated/');
+      expect(tones(el, 'active')).toEqual([]);
+    });
+
+    test('the tree’s styles draw both marks', () => {
+      const css = treeLook(false).unsafeCSS;
+      expect(css).toContain('[data-item-tone~="active"]');
+      expect(css).toContain('[data-item-tone~="holds-active"]');
+      // A viewed (dimmed) file keeps full strength while it is the open one.
+      const active = css.indexOf('[data-type="item"][data-item-tone~="active"] {');
+      const override = css.indexOf('&[data-item-muted="true"]', active);
+      expect(active).toBeGreaterThan(-1);
+      expect(override).toBeGreaterThan(active);
+      expect(css.slice(override, css.indexOf('}', override))).toContain('opacity: 1');
+    });
   });
 });

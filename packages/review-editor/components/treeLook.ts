@@ -30,18 +30,18 @@ const unsafeCSS = `
   :host([data-tree-grouping]:not([data-tree-grouping="none"])) {
     --review-group-icon-gap: 5px;
 
-    & [data-item-tone="heading"] {
+    & [data-item-tone~="heading"] {
       --trees-icon-nudge: 0px;
     }
 
-    & :is([data-item-tone="heading"], [data-item-parent-path]) {
+    & :is([data-item-tone~="heading"], [data-item-parent-path]) {
       padding-inline-start: calc(var(--trees-item-padding-x) / 2);
     }
     & [data-item-section="spacing-item"]:first-child {
       margin-right: calc(var(--trees-level-gap) - 1px + var(--review-group-icon-gap));
     }
   }
-  [data-item-tone="heading"] {
+  [data-item-tone~="heading"] {
     & > [data-item-section="content"] {
       font-weight: 600;
     }
@@ -79,6 +79,37 @@ const unsafeCSS = `
   }
   :host([data-lead-room]) [data-type="item"] {
     padding-inline-start: calc(var(--trees-item-padding-x) + ${LEAD_ROOM}px);
+  }
+  /* Fork (CUSTOM-NAVIGATION.md): the file shown in the main view (ChangesTreeView's \`active\` tone): an accent bar at
+     the left edge, a tint and a bolder name. Focus keeps Pierre's ring (:before) and hover its muted background, so all
+     three read apart. A folded folder or group holding the active file (\`holds-active\`) gets a lighter bar alone. */
+  [data-type="item"]:is([data-item-tone~="active"], [data-item-tone~="holds-active"])::after {
+    content: "";
+    position: absolute;
+    inset-block: 3px;
+    inset-inline-start: 0;
+    width: 3px;
+    border-radius: 2px;
+    background-color: var(--trees-accent);
+    pointer-events: none;
+  }
+  [data-type="item"][data-item-tone~="holds-active"]::after {
+    background-color: color-mix(in oklab, var(--trees-accent) 45%, transparent);
+  }
+  [data-type="item"][data-item-tone~="active"] {
+    background-color: color-mix(in oklab, var(--trees-accent) 14%, var(--trees-bg));
+    --truncate-marker-background-overlay-color: color-mix(in oklab, var(--trees-accent) 14%, var(--trees-bg));
+    &:hover, &[data-item-context-hover="true"] {
+      background-color: color-mix(in oklab, var(--trees-accent) 20%, var(--trees-bg));
+      --truncate-marker-background-overlay-color: color-mix(in oklab, var(--trees-accent) 20%, var(--trees-bg));
+    }
+    & > [data-item-section="content"] {
+      font-weight: 600;
+    }
+    /* A viewed file is dimmed (\`data-item-muted\`, below); the open one keeps full strength so its mark reads. */
+    &[data-item-muted="true"] > :is([data-item-section="content"], [data-item-section="icon"], [data-item-section="trail"], [data-item-section="git"]) {
+      opacity: 1;
+    }
   }
   [data-item-muted="true"] > :is([data-item-section="content"], [data-item-section="icon"], [data-item-section="trail"], [data-item-section="git"]) {
     opacity: 0.5;
